@@ -11,6 +11,8 @@ python-bot/applications-stats-preview.png
 python-bot/logs
 python-bot/backups
 python-bot/data
+data
+
 
 paper-plugin/target
 *.log

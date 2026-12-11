@@ -14,3 +14,4 @@ python-bot.zip
 
 .ruff_cache
 backups/
+data/
