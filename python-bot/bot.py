@@ -947,6 +947,7 @@ class ApplicationFlow:
     def _register_handlers(self) -> None:
         self.router.message(Command("start"))(self.start)
         self.router.message(Command("admins"))(self.open_admin_panel)
+        self.router.message(Command("console"))(self.run_console_cmd)
         self.router.message(Command("topic"))(self.show_topic)
         self.router.message(F.chat.id == self.config.admin_chat_id)(
             self.handle_admin_message
@@ -982,6 +983,57 @@ class ApplicationFlow:
         await message.answer(
             Strings.ADMIN_PANEL, reply_markup=self._admin_panel_keyboard()
         )
+
+    @_user_locked
+    async def run_console_cmd(self, message: Message) -> None:
+        if not self._is_admin(message.from_user.id):
+            if message.chat.type == "private":
+                await message.answer(Strings.NO_ACCESS)
+            return
+        if (
+            message.chat.type != "private"
+            and message.chat.id != self.config.admin_chat_id
+        ):
+            return
+        parts = (message.text or "").split(maxsplit=1)
+        command = parts[1].strip() if len(parts) > 1 else ""
+        if command.startswith("/"):
+            command = command[1:].lstrip()
+        if not command:
+            await message.answer(
+                "Использование: <code>/console &lt;команда&gt;</code>\n"
+                "Пример: <code>/console list</code>"
+            )
+            return
+        await self._execute_console_command(message, command, keep_mode=False)
+
+    async def _execute_console_command(
+        self, message: Message, command: str, *, keep_mode: bool
+    ) -> None:
+        log_admin.info("Админ %s выполнил в консоли: /%s", who(message.from_user), command)
+        markup = self._console_keyboard() if keep_mode else None
+        try:
+            result = await self.bridge.exec_command(command)
+            ok = bool(result.get("ok", True))
+            output = str(result.get("output") or "").strip()
+            header = (
+                f"✅ <code>/{html.escape(command)}</code>"
+                if ok
+                else f"⚠️ <code>/{html.escape(command)}</code> (команда не выполнена)"
+            )
+            body = (
+                f"\n<pre>{self._escape_capped(output, 3500)}</pre>"
+                if output
+                else "\n<i>(консоль не вернула вывода)</i>"
+            )
+            await message.answer(header + body, reply_markup=markup)
+        except Exception as exc:
+            log_admin.warning("Команда /%s не выполнена: %s", command, exc)
+            suffix = "\n\nРежим консоли остается включенным." if keep_mode else ""
+            await message.answer(
+                f"Ошибка при отправке команды: <code>{html.escape(str(exc))}</code>{suffix}",
+                reply_markup=markup,
+            )
 
     async def show_topic(self, message: Message) -> None:
         thread_id = message.message_thread_id
@@ -1948,32 +2000,7 @@ class ApplicationFlow:
                     Strings.EMPTY_COMMAND, reply_markup=self._console_keyboard()
                 )
                 return True
-            log_admin.info("Админ %s выполнил в консоли: /%s", who(message.from_user), command)
-            try:
-                result = await self.bridge.exec_command(command)
-                ok = bool(result.get("ok", True))
-                output = str(result.get("output") or "").strip()
-                header = (
-                    f"✅ <code>/{html.escape(command)}</code>"
-                    if ok
-                    else f"⚠️ <code>/{html.escape(command)}</code> (команда не выполнена)"
-                )
-                body = (
-                    f"\n<pre>{self._escape_capped(output, 3500)}</pre>"
-                    if output
-                    else "\n<i>(консоль не вернула вывода)</i>"
-                )
-                await message.answer(
-                    header + body,
-                    reply_markup=self._console_keyboard(),
-                )
-            except Exception as exc:
-                log_admin.warning("Команда /%s не выполнена: %s", command, exc)
-                await message.answer(
-                    f"Ошибка при отправке команды: <code>{html.escape(str(exc))}</code>\n\n"
-                    "Режим консоли остается включенным.",
-                    reply_markup=self._console_keyboard(),
-                )
+            await self._execute_console_command(message, command, keep_mode=True)
             return True
         if message_text.startswith("/"):
             return False
