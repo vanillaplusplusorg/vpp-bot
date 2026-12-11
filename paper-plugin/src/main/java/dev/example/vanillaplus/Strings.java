@@ -14,6 +14,7 @@ public enum Strings {
     PLAYER_INFO_ENDPOINT("/player/info"),
     CHAT_EVENTS_ENDPOINT("/chat/events"),
     CHAT_BROADCAST_ENDPOINT("/chat/broadcast"),
+    CHAT_IMAGE_ENDPOINT("/chat/image"),
     CHAT_TPS_ENDPOINT("/chat/tps"),
     ERROR_METHOD_NOT_ALLOWED("{\"error\":\"method_not_allowed\"}"),
     ERROR_UNAUTHORIZED("{\"error\":\"unauthorized\"}"),

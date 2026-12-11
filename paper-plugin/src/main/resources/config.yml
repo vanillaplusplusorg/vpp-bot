@@ -5,7 +5,7 @@ token: "change-this-long-random-secret"
 console:
   # Enables /console/exec for the Telegram admin panel.
   # Keep host bound to 127.0.0.1 or firewall this port, and use a strong token.
-  enabled: true
+  enabled: false
   # "*" allows full console management. Replace with command prefixes for a stricter setup.
   allowed-commands:
     - "*"

@@ -5,7 +5,9 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import io.papermc.paper.advancement.AdvancementDisplay;
 import io.papermc.paper.event.player.AsyncChatEvent;
+import net.kyori.adventure.key.Key;
 import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.format.NamedTextColor;
 import net.kyori.adventure.text.minimessage.MiniMessage;
 import net.kyori.adventure.text.minimessage.tag.resolver.Placeholder;
 import net.kyori.adventure.text.minimessage.tag.resolver.TagResolver;
@@ -33,6 +35,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
@@ -42,8 +45,11 @@ import java.util.concurrent.ConcurrentHashMap;
 public final class ChatSync implements Listener, CommandExecutor {
     private static final int MAX_EVENTS = 500;
 
+    public record EmojiSpan(int offset, int length, String key) {}
+
     private final VanillaPlusPlusPlugin plugin;
     private final Gson gson;
+    private final TgImages tgImages;
     private final List<JsonObject> events = new ArrayList<>();
     private final Set<UUID> muted = ConcurrentHashMap.newKeySet();
     private final Path muteFile;
@@ -52,8 +58,13 @@ public final class ChatSync implements Listener, CommandExecutor {
     private volatile long deliveredUpTo = 0;
 
     public ChatSync(VanillaPlusPlusPlugin plugin, Gson gson) {
+        this(plugin, gson, null);
+    }
+
+    public ChatSync(VanillaPlusPlusPlugin plugin, Gson gson, TgImages tgImages) {
         this.plugin = plugin;
         this.gson = gson;
+        this.tgImages = tgImages;
         this.muteFile = plugin.getDataFolder().toPath().resolve("muted-players.txt");
         loadMuted();
     }
@@ -107,10 +118,22 @@ public final class ChatSync implements Listener, CommandExecutor {
     }
 
     public void broadcast(String sender, String text, String reply) {
-        broadcast(sender, text, reply, null, null);
+        broadcast(sender, text, reply, null, null, List.of(), null);
     }
 
     public void broadcast(String sender, String text, String reply, String formatOverride, String replyOverride) {
+        broadcast(sender, text, reply, formatOverride, replyOverride, List.of(), null);
+    }
+
+    public void broadcast(
+            String sender,
+            String text,
+            String reply,
+            String formatOverride,
+            String replyOverride,
+            List<EmojiSpan> emojis,
+            String stickerKey
+    ) {
         String replyFormat = replyOverride != null && !replyOverride.isBlank()
                 ? replyOverride
                 : plugin.getConfig().getString("chat-bridge.format.reply", "<gray>[Ответ: <reply>]</gray> ");
@@ -124,21 +147,105 @@ public final class ChatSync implements Listener, CommandExecutor {
         if (reply != null && !reply.isBlank()) {
             replyPart = miniMessage(replyFormat, Placeholder.unparsed("reply", reply));
         }
-        Component message = miniMessage(
+        String safeSender = sender == null ? "Telegram" : sender;
+        String safeText = text == null ? "" : text;
+        Component plainMessage = miniMessage(
                 messageFormat,
                 Placeholder.component("reply", replyPart),
-                Placeholder.unparsed("sender", sender == null ? "Telegram" : sender),
-                Placeholder.unparsed("text", text == null ? "" : text)
+                Placeholder.unparsed("sender", safeSender),
+                Placeholder.unparsed("text", safeText)
         );
         if (!messageFormat.contains("<reply>")) {
-            message = replyPart.append(message);
+            plainMessage = replyPart.append(plainMessage);
         }
-        Bukkit.getConsoleSender().sendMessage(message);
+
+        Component richMessage = buildRichMessage(
+                messageFormat, replyPart, safeSender, safeText, emojis, stickerKey, plainMessage
+        );
+
+        Bukkit.getConsoleSender().sendMessage(plainMessage);
         for (Player player : Bukkit.getOnlinePlayers()) {
             if (!muted.contains(player.getUniqueId())) {
-                player.sendMessage(message);
+                player.sendMessage(TgImages.draws(player) ? richMessage : plainMessage);
             }
         }
+    }
+
+    private Component buildRichMessage(
+            String messageFormat,
+            Component replyPart,
+            String sender,
+            String text,
+            List<EmojiSpan> emojis,
+            String stickerKey,
+            Component fallback
+    ) {
+        if (tgImages == null) {
+            return fallback;
+        }
+        boolean hasSticker = stickerKey != null && !stickerKey.isBlank() && tgImages.ready(stickerKey);
+        List<EmojiSpan> readyEmojis = new ArrayList<>();
+        if (emojis != null && !emojis.isEmpty()) {
+            for (EmojiSpan span : emojis) {
+                if (span.offset() >= 0
+                        && span.length() > 0
+                        && span.offset() + span.length() <= text.length()
+                        && tgImages.ready(span.key())) {
+                    readyEmojis.add(span);
+                }
+            }
+            readyEmojis.sort(Comparator.comparingInt(EmojiSpan::offset));
+        }
+        if (!hasSticker && readyEmojis.isEmpty()) {
+            return fallback;
+        }
+
+        Component textPart;
+        if (hasSticker && text.startsWith("[Стикер")) {
+            textPart = Component.empty();
+        } else if (!readyEmojis.isEmpty()) {
+            var builder = Component.text();
+            int cursor = 0;
+            for (EmojiSpan span : readyEmojis) {
+                if (span.offset() < cursor) {
+                    continue;
+                }
+                if (span.offset() > cursor) {
+                    builder.append(Component.text(text.substring(cursor, span.offset())));
+                }
+                builder.append(Component.text("e", NamedTextColor.WHITE)
+                        .font(Key.key(TgImages.FONT, span.key())));
+                cursor = span.offset() + span.length();
+            }
+            if (cursor < text.length()) {
+                builder.append(Component.text(text.substring(cursor)));
+            }
+            textPart = builder.build();
+        } else {
+            textPart = Component.text(text);
+        }
+
+        Component result = miniMessage(
+                messageFormat,
+                Placeholder.component("reply", replyPart),
+                Placeholder.unparsed("sender", sender),
+                Placeholder.component("text", textPart)
+        );
+        if (!messageFormat.contains("<reply>")) {
+            result = replyPart.append(result);
+        }
+        if (hasSticker) {
+            var withSticker = Component.text().append(result);
+            String cols = "abcd".substring(0, TgImages.ROWS);
+            for (int row = 0; row < TgImages.ROWS; row++) {
+                withSticker.append(Component.newline())
+                        .append(Component.text("  "))
+                        .append(Component.text(cols, NamedTextColor.WHITE)
+                                .font(Key.key(TgImages.FONT, stickerKey + "/r" + row)));
+            }
+            result = withSticker.build();
+        }
+        return result;
     }
 
     public String tps() {
@@ -171,7 +278,7 @@ public final class ChatSync implements Listener, CommandExecutor {
         enqueue("chat", event.getPlayer().getName(), displayName(event.getPlayer()), text, null, null, false);
     }
 
-    @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = false)
+    @EventHandler(priority = EventPriority.LOW, ignoreCancelled = true)
     public void onLegacyChat(AsyncPlayerChatEvent event) {
         String prefix = incompatiblePrefix();
         if (!enabled() || prefix == null || isVanished(event.getPlayer())) {
@@ -252,7 +359,7 @@ public final class ChatSync implements Listener, CommandExecutor {
                 sender.sendMessage("Нет прав.");
                 return true;
             }
-            plugin.reloadConfig();
+            plugin.reloadBridgeConfig();
             sender.sendMessage("Конфиг моста перечитан.");
             return true;
         }

@@ -123,7 +123,130 @@ class ChatBridgeFormatTest(unittest.TestCase):
         marked = settings(REQUIRE_PREFIX_MINECRAFT="!")
         self.assertIsNone(format_server_event({"type": "chat", "username": "Steve", "text": "hi"}, marked))
         sent = format_server_event({"type": "chat", "username": "Steve", "text": "!hi"}, marked)
-        self.assertEqual(sent, "<b>Steve</b>: hi")
+        self.assertTrue((sent or "").endswith("<b>Steve</b>: hi"))
+
+    def test_custom_event_respects_chat_target(self) -> None:
+        from chat_bridge import topic_for_event
+
+        loaded = load_chat_bridge_settings(
+            {"CHAT_BRIDGE": {"STATUS_TOPIC_ID": 4, "CHAT_TOPIC_ID": 9}}, -100
+        )
+        self.assertEqual(topic_for_event("custom", loaded, "status"), 4)
+        self.assertEqual(topic_for_event("custom", loaded, "42"), 42)
+        self.assertEqual(topic_for_event("custom", loaded, "chat"), 9)
+
+    def test_forum_edit_respects_prefix_and_ignores_commands(self) -> None:
+        import asyncio
+        from types import SimpleNamespace
+        from chat_bridge import ForumChatBridge
+
+        sent: list[tuple[str, str]] = []
+
+        class FakeServer:
+            async def poll_chat_events(self, after: int):
+                return "", []
+
+            async def broadcast_chat(
+                self, sender, text, reply, message_format=None, reply_format=None, emojis=None, sticker_key=None
+            ):
+                sent.append((sender, text))
+
+            async def upload_chat_image(self, key: str, png_bytes: bytes) -> None:
+                pass
+
+            async def get_tps(self):
+                return {}
+
+            async def get_online(self):
+                return {}
+
+        bridge = ForumChatBridge(settings(REQUIRE_PREFIX_TELEGRAM="!"), FakeServer())
+
+        def fake_msg(text: str):
+            return SimpleNamespace(
+                chat=SimpleNamespace(id=-100),
+                from_user=SimpleNamespace(is_bot=False, username="Steve", full_name="Steve", id=1),
+                text=text,
+                caption=None,
+                message_thread_id=None,
+                animation=None, photo=None, video=None, video_note=None,
+                voice=None, audio=None, document=None, sticker=None, poll=None,
+            )
+
+        async def scenario() -> None:
+            await bridge.on_forum_edit(fake_msg("/list"))
+            await bridge.on_forum_edit(fake_msg("plain text"))
+            await bridge.on_forum_edit(fake_msg("!hello"))
+
+        asyncio.run(scenario())
+        self.assertEqual(sent, [("Steve", "✎ hello")])
+
+    def test_tg_media_converts_and_uploads_emoji_and_animated_sticker_thumb(self) -> None:
+        import asyncio
+        from io import BytesIO
+        from types import SimpleNamespace
+        from PIL import Image
+        from tg_media import TelegramMediaCache, emoji_key, sticker_key, to_square_png
+
+        # Build tiny WebP image in memory
+        buf = BytesIO()
+        Image.new("RGBA", (64, 48), (255, 120, 160, 255)).save(buf, format="WEBP")
+        webp_bytes = buf.getvalue()
+
+        png32 = to_square_png(webp_bytes, 32)
+        assert png32 is not None
+        with Image.open(BytesIO(png32)) as out:
+            self.assertEqual(out.size, (32, 32))
+            self.assertEqual(out.format, "PNG")
+
+        uploaded: dict[str, bytes] = {}
+
+        class FakeUploader:
+            async def upload_chat_image(self, key: str, png_bytes: bytes) -> None:
+                uploaded[key] = png_bytes
+
+        class FakeBot:
+            async def get_custom_emoji_stickers(self, ids: list[str]):
+                return [
+                    SimpleNamespace(
+                        custom_emoji_id=ids[0],
+                        is_animated=False,
+                        is_video=False,
+                        file_id="emoji_file_1",
+                        thumbnail=None,
+                    )
+                ]
+
+            async def get_file(self, file_id: str):
+                return SimpleNamespace(file_path=f"path/{file_id}", file_size=len(webp_bytes))
+
+            async def download_file(self, file_path: str, destination: BytesIO):
+                destination.write(webp_bytes)
+
+        msg = SimpleNamespace(
+            text="hi 🔥!",
+            caption=None,
+            entities=[SimpleNamespace(type="custom_emoji", offset=3, length=2, custom_emoji_id="5368324170671202286")],
+            caption_entities=None,
+            sticker=SimpleNamespace(
+                file_unique_id="AgAD_test_unique",
+                file_id="tgs_file",
+                is_animated=True,
+                is_video=False,
+                thumbnail=SimpleNamespace(file_id="thumb_file"),
+                emoji="🔥",
+            ),
+        )
+
+        cache = TelegramMediaCache(FakeUploader())
+        emojis, sk = asyncio.run(cache.prepare_message_media(FakeBot(), msg))
+        ek = emoji_key("5368324170671202286")
+        expected_sk = sticker_key("AgAD_test_unique")
+        self.assertEqual(len(ek), 24)
+        self.assertEqual(emojis, [{"offset": 3, "length": 2, "key": ek}])
+        self.assertEqual(sk, expected_sk)
+        self.assertIn(ek, uploaded)
+        self.assertIn(expected_sk, uploaded)
 
 
 if __name__ == "__main__":

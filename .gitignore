@@ -3,6 +3,7 @@ python-bot/__pycache__/
 python-bot/config.yml
 python-bot/*.db
 python-bot/data/
+python-bot/logs/
 python-bot/applications-stats-preview.png
 python-bot/debug-*.txt
 python-bot/test-*.png

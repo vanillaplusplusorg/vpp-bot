@@ -1,0 +1,14 @@
+services:
+  bot:
+    build: .
+    image: vanilla-login-bot
+    container_name: vanilla-login-bot
+    restart: unless-stopped
+    # Bot reaches the Paper plugin bridge at 127.0.0.1:8088 on the host.
+    network_mode: host
+    volumes:
+      - ./python-bot/config.yml:/app/config.yml:ro
+      - bot-data:/data
+
+volumes:
+  bot-data:

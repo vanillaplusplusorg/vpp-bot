@@ -4,6 +4,11 @@ ADMIN_CHAT_ID: "-1001234567890"
 FORUM_CHAT_ID: "123456789"
 # Бот отвечает реплаем на сообщение, на которое реагирует.
 REPLY_TO_MESSAGES: true
+# Логи бота: кто что сделал (заявки, жалобы, действия админов).
+LOGGING:
+  LEVEL: "INFO"          # DEBUG — ещё и каждое входящее сообщение и нажатие кнопки
+  FILE: "logs/bot.log"   # пусто — только консоль; файл ротируется по 5 МБ, хранится 5 штук
+  COLORS: "auto"         # auto / true / false — цвета в консоли
 ADMINS:
   - "123456789"
 
@@ -67,21 +72,21 @@ CHAT_BRIDGE:
   # {tps}, {tps5m}, {tps15m}, {mspt}, {error}. Пустая строка — не отправлять.
   # Удалите ключ, чтобы вернуть вид по умолчанию.
   FORMAT:
-    SERVER_START: "✅ Сервер запущен!"
-    SERVER_STOP: "❌ Сервер остановлен!"
-    JOIN: "🥳 {name} зашёл на сервер"
-    FIRST_JOIN: "🥳 {name} в первый раз зашёл на сервер"
-    LEAVE: "😕 {name} покинул сервер"
-    DEATH: "☠️ {text}"
-    DEATH_UNKNOWN: "☠️ {name} погиб"
-    ADVANCEMENT_TASK: "😼 {name} получил достижение <b>{title}</b>"
-    ADVANCEMENT_GOAL: "🎯 {name} достиг цели <b>{title}</b>"
-    ADVANCEMENT_CHALLENGE: "🏅 {name} завершил испытание <b>{title}</b>"
+    SERVER_START: '<tg-emoji emoji-id="5776375003280838798">✅</tg-emoji> Сервер запущен!'
+    SERVER_STOP: '<tg-emoji emoji-id="5778527486270770928">❌</tg-emoji> Сервер остановлен!'
+    JOIN: '<tg-emoji emoji-id="5994750571041525522">👋</tg-emoji> {name} зашёл на сервер'
+    FIRST_JOIN: '<tg-emoji emoji-id="5994502837327892086">🎉</tg-emoji> {name} в первый раз зашёл на сервер'
+    LEAVE: '<tg-emoji emoji-id="5877341274863832725">🚪</tg-emoji> {name} покинул сервер'
+    DEATH: '<tg-emoji emoji-id="5881702736843511327">☠️</tg-emoji> {text}'
+    DEATH_UNKNOWN: '<tg-emoji emoji-id="5881702736843511327">☠️</tg-emoji> {name} погиб'
+    ADVANCEMENT_TASK: '<tg-emoji emoji-id="5958376256788502078">⭐️</tg-emoji> {name} получил достижение <b>{title}</b>'
+    ADVANCEMENT_GOAL: '<tg-emoji emoji-id="5931621672846103580">🎯</tg-emoji> {name} достиг цели <b>{title}</b>'
+    ADVANCEMENT_CHALLENGE: '<tg-emoji emoji-id="6008118472066732010">🏅</tg-emoji> {name} завершил испытание <b>{title}</b>'
     ADVANCEMENT_DESCRIPTION: "\n<i>{description}</i>"
-    CHAT: "<b>{name}</b>: {text}"
-    LIST: "📝 Онлайн {count}: {players}"
-    LIST_EMPTY: "📝 Сейчас никто не играет"
-    TPS: "📊 TPS: <code>{tps}</code>\n⏱️ MSPT: <code>{mspt}</code>"
+    CHAT: '<tg-emoji emoji-id="5886666250158870040">💬</tg-emoji> <b>{name}</b>: {text}'
+    LIST: '<tg-emoji emoji-id="5915556996215476302">👥</tg-emoji> Онлайн {count}: {players}'
+    LIST_EMPTY: '<tg-emoji emoji-id="5915556996215476302">👥</tg-emoji> Сейчас никто не играет'
+    TPS: '<tg-emoji emoji-id="5877485980901971030">📊</tg-emoji> TPS: <code>{tps}</code>\n<tg-emoji emoji-id="5778605968208170641">🕒</tg-emoji> MSPT: <code>{mspt}</code>'
     SERVER_UNAVAILABLE: "Сервер недоступен: {error}"
   # Вид сообщений из Telegram внутри Minecraft. Формат MiniMessage:
   # <aqua>, <gray>, <#ff8800>, <bold>, <gradient:#5e4fa2:#f79459>...</gradient>.

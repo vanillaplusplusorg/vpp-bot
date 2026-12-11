@@ -23,7 +23,13 @@ public final class Bukkit {
         return new ConsoleCommandSender();
     }
 
-    public static boolean dispatchCommand(ConsoleCommandSender sender, String command) {
+    public static org.bukkit.command.CommandSender createCommandSender(
+            java.util.function.Consumer<? super net.kyori.adventure.text.Component> feedback
+    ) {
+        return new ConsoleCommandSender();
+    }
+
+    public static boolean dispatchCommand(org.bukkit.command.CommandSender sender, String command) {
         return true;
     }
 

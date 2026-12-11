@@ -1,12 +1,17 @@
 package dev.example.vanillaplus;
 
 import com.google.gson.Gson;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParseException;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 import org.bukkit.Bukkit;
+import org.bukkit.ChatColor;
 import org.bukkit.OfflinePlayer;
+import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
 import org.bukkit.plugin.java.JavaPlugin;
 
@@ -16,7 +21,9 @@ import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.Callable;
@@ -34,7 +41,8 @@ public final class VanillaPlusPlusPlugin extends JavaPlugin {
     private final Gson gson = new Gson();
     private HttpServer server;
     private ExecutorService executor;
-    private String token;
+    private volatile String token;
+    private TgImages tgImages;
     private ChatSync chatSync;
 
     @Override
@@ -47,6 +55,8 @@ public final class VanillaPlusPlusPlugin extends JavaPlugin {
 
         if (token == null || token.isBlank() || token.equals(Strings.DEFAULT_TOKEN.get())) {
             console("Set a strong token in " + Strings.CONFIG_PATH.get() + " before using the bridge.");
+            Bukkit.getPluginManager().disablePlugin(this);
+            return;
         }
 
         try {
@@ -58,12 +68,15 @@ public final class VanillaPlusPlusPlugin extends JavaPlugin {
             if (getConfig().getBoolean("console.enabled", false)) {
                 server.createContext(Strings.CONSOLE_EXEC_ENDPOINT.get(), this::handleConsoleExec);
             }
-            chatSync = new ChatSync(this, gson);
+            tgImages = new TgImages(this);
+            tgImages.register();
+            chatSync = new ChatSync(this, gson, tgImages);
             chatSync.register();
             server.createContext(Strings.CHAT_EVENTS_ENDPOINT.get(), this::handleChatEvents);
             server.createContext(Strings.CHAT_BROADCAST_ENDPOINT.get(), this::handleChatBroadcast);
+            server.createContext(Strings.CHAT_IMAGE_ENDPOINT.get(), this::handleChatImage);
             server.createContext(Strings.CHAT_TPS_ENDPOINT.get(), this::handleChatTps);
-            executor = Executors.newSingleThreadExecutor();
+            executor = Executors.newFixedThreadPool(4);
             server.setExecutor(executor);
             server.start();
             console(String.format(Strings.BRIDGE_LISTENING.get(), host, port));
@@ -87,8 +100,8 @@ public final class VanillaPlusPlusPlugin extends JavaPlugin {
         String command;
         try (InputStreamReader reader = new InputStreamReader(exchange.getRequestBody(), StandardCharsets.UTF_8)) {
             JsonObject body = gson.fromJson(reader, JsonObject.class);
-            command = body != null && body.has("command") ? body.get("command").getAsString() : "";
-        } catch (JsonParseException | IllegalStateException exception) {
+            command = optionalString(body, "command");
+        } catch (JsonParseException | IllegalStateException | UnsupportedOperationException exception) {
             sendJson(exchange, 400, Strings.ERROR_INVALID_JSON.get());
             return;
         }
@@ -116,9 +129,9 @@ public final class VanillaPlusPlusPlugin extends JavaPlugin {
             return;
         }
 
-        final boolean ok;
+        final ConsoleResult result;
         try {
-            ok = callOnServerThread(() -> dispatchConsole(command));
+            result = callOnServerThread(() -> dispatchConsole(command));
         } catch (Exception exception) {
             console("Console command failed: " + exception.getMessage());
             sendJson(exchange, 500, Strings.ERROR_SERVER_THREAD.get());
@@ -127,15 +140,40 @@ public final class VanillaPlusPlusPlugin extends JavaPlugin {
 
         JsonObject response = new JsonObject();
         response.addProperty("status", "ok");
-        response.addProperty("ok", ok);
+        response.addProperty("ok", result.ok());
         response.addProperty("command", command);
+        response.addProperty("output", result.output());
         sendJson(exchange, 200, gson.toJson(response));
     }
 
-    private boolean dispatchConsole(String command) {
-        boolean ok = Bukkit.dispatchCommand(Bukkit.getConsoleSender(), command);
+    private record ConsoleResult(boolean ok, String output) {}
+
+    private ConsoleResult dispatchConsole(String command) {
+        List<String> lines = new ArrayList<>();
+        CommandSender sender = Bukkit.createCommandSender(component -> {
+            if (component == null) {
+                return;
+            }
+            String plain = PlainTextComponentSerializer.plainText().serialize(component);
+            plain = ChatColor.stripColor(plain);
+            if (plain != null && !plain.isBlank()) {
+                synchronized (lines) {
+                    if (lines.size() < 100) {
+                        lines.add(plain.trim());
+                    }
+                }
+            }
+        });
+        boolean ok = Bukkit.dispatchCommand(sender, command);
+        String output;
+        synchronized (lines) {
+            output = String.join("\n", lines);
+        }
+        if (output.length() > 3500) {
+            output = output.substring(0, 3499) + "…";
+        }
         console("Executed console command: " + command + " => " + (ok ? "ok" : "failed"));
-        return ok;
+        return new ConsoleResult(ok, output);
     }
 
     @Override
@@ -188,14 +226,32 @@ public final class VanillaPlusPlusPlugin extends JavaPlugin {
         String reply;
         String format;
         String replyFormat;
+        String stickerKey;
+        List<ChatSync.EmojiSpan> emojis = new ArrayList<>();
         try (InputStreamReader reader = new InputStreamReader(exchange.getRequestBody(), StandardCharsets.UTF_8)) {
             JsonObject body = gson.fromJson(reader, JsonObject.class);
-            sender = body != null && body.has("sender") ? body.get("sender").getAsString() : "";
-            text = body != null && body.has("text") ? body.get("text").getAsString() : "";
+            sender = optionalString(body, "sender");
+            text = optionalString(body, "text");
             reply = optionalString(body, "reply");
             format = optionalString(body, "format");
             replyFormat = optionalString(body, "reply_format");
-        } catch (JsonParseException | IllegalStateException exception) {
+            stickerKey = optionalString(body, "sticker_key");
+            if (body != null && body.has("emojis") && body.get("emojis").isJsonArray()) {
+                JsonArray arr = body.getAsJsonArray("emojis");
+                for (JsonElement elem : arr) {
+                    if (!elem.isJsonObject()) continue;
+                    JsonObject obj = elem.getAsJsonObject();
+                    if (!obj.has("offset") || !obj.has("length")) continue;
+                    String key = optionalString(obj, "key");
+                    if (!TgImages.isValidKey(key)) continue;
+                    emojis.add(new ChatSync.EmojiSpan(
+                            obj.get("offset").getAsInt(),
+                            obj.get("length").getAsInt(),
+                            key
+                    ));
+                }
+            }
+        } catch (JsonParseException | IllegalStateException | UnsupportedOperationException | NumberFormatException exception) {
             sendJson(exchange, 400, Strings.ERROR_INVALID_JSON.get());
             return;
         }
@@ -208,14 +264,53 @@ public final class VanillaPlusPlusPlugin extends JavaPlugin {
         final String quoted = reply;
         final String messageFormat = format;
         final String quoteFormat = replyFormat;
+        final String sticker = stickerKey;
+        final List<ChatSync.EmojiSpan> emojiSpans = List.copyOf(emojis);
         try {
             callOnServerThread(() -> {
-                chatSync.broadcast(from, message, quoted, messageFormat, quoteFormat);
+                chatSync.broadcast(from, message, quoted, messageFormat, quoteFormat, emojiSpans, sticker);
                 return true;
             });
         } catch (Exception exception) {
             console("Chat broadcast failed: " + exception.getMessage());
             sendJson(exchange, 500, Strings.ERROR_SERVER_THREAD.get());
+            return;
+        }
+        sendJson(exchange, 200, Strings.STATUS_OK.get());
+    }
+
+    private void handleChatImage(HttpExchange exchange) throws IOException {
+        if (!exchange.getRequestMethod().equalsIgnoreCase("POST")) {
+            sendJson(exchange, 405, Strings.ERROR_METHOD_NOT_ALLOWED.get());
+            return;
+        }
+        if (!isAuthorized(exchange)) {
+            sendJson(exchange, 401, Strings.ERROR_UNAUTHORIZED.get());
+            return;
+        }
+        String key;
+        String pngBase64;
+        try (InputStreamReader reader = new InputStreamReader(exchange.getRequestBody(), StandardCharsets.UTF_8)) {
+            JsonObject body = gson.fromJson(reader, JsonObject.class);
+            key = optionalString(body, "key");
+            pngBase64 = optionalString(body, "png");
+        } catch (JsonParseException | IllegalStateException | UnsupportedOperationException exception) {
+            sendJson(exchange, 400, Strings.ERROR_INVALID_JSON.get());
+            return;
+        }
+        if (!TgImages.isValidKey(key) || pngBase64.isBlank()) {
+            sendJson(exchange, 422, Strings.ERROR_INVALID_JSON.get());
+            return;
+        }
+        byte[] png;
+        try {
+            png = Base64.getDecoder().decode(pngBase64);
+        } catch (IllegalArgumentException exception) {
+            sendJson(exchange, 422, Strings.ERROR_INVALID_JSON.get());
+            return;
+        }
+        if (tgImages == null || !tgImages.save(key, png)) {
+            sendJson(exchange, 422, Strings.ERROR_INVALID_JSON.get());
             return;
         }
         sendJson(exchange, 200, Strings.STATUS_OK.get());
@@ -262,8 +357,8 @@ public final class VanillaPlusPlusPlugin extends JavaPlugin {
         String nickname;
         try (InputStreamReader reader = new InputStreamReader(exchange.getRequestBody(), StandardCharsets.UTF_8)) {
             JsonObject body = gson.fromJson(reader, JsonObject.class);
-            nickname = body != null && body.has("nickname") ? body.get("nickname").getAsString() : "";
-        } catch (JsonParseException | IllegalStateException exception) {
+            nickname = optionalString(body, "nickname");
+        } catch (JsonParseException | IllegalStateException | UnsupportedOperationException exception) {
             sendJson(exchange, 400, Strings.ERROR_INVALID_JSON.get());
             return;
         }
@@ -449,17 +544,36 @@ public final class VanillaPlusPlusPlugin extends JavaPlugin {
         }
         for (String part : query.split("&")) {
             String[] pair = part.split("=", 2);
-            String key = URLDecoder.decode(pair[0], StandardCharsets.UTF_8);
-            if (key.equals(name)) {
-                return pair.length > 1 ? URLDecoder.decode(pair[1], StandardCharsets.UTF_8) : "";
+            try {
+                String key = URLDecoder.decode(pair[0], StandardCharsets.UTF_8);
+                if (key.equals(name)) {
+                    return pair.length > 1 ? URLDecoder.decode(pair[1], StandardCharsets.UTF_8) : "";
+                }
+            } catch (IllegalArgumentException exception) {
+                return null;
             }
         }
         return null;
     }
 
+    public void reloadBridgeConfig() {
+        reloadConfig();
+        token = getConfig().getString("token", "");
+    }
+
     private boolean isAuthorized(HttpExchange exchange) {
+        String current = token;
+        if (current == null || current.isBlank() || current.equals(Strings.DEFAULT_TOKEN.get())) {
+            return false;
+        }
         String authorization = exchange.getRequestHeaders().getFirst("Authorization");
-        return ("Bearer " + token).equals(authorization);
+        if (authorization == null) {
+            return false;
+        }
+        return MessageDigest.isEqual(
+                ("Bearer " + current).getBytes(StandardCharsets.UTF_8),
+                authorization.getBytes(StandardCharsets.UTF_8)
+        );
     }
 
     private void sendJson(HttpExchange exchange, int status, String body) throws IOException {

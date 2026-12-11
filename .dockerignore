@@ -8,6 +8,9 @@ python-bot/config.yml
 python-bot/*.db
 python-bot/*.log
 python-bot/applications-stats-preview.png
+python-bot/logs
+python-bot/backups
+python-bot/data
 
 paper-plugin/target
 *.log

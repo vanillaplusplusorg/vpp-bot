@@ -1,10 +1,13 @@
 ﻿import asyncio
+import base64
 import functools
 import html
 import json
+import logging
 import re
 import shutil
 import sqlite3
+import time
 from urllib.parse import quote
 from collections import Counter
 from dataclasses import dataclass, field
@@ -18,7 +21,7 @@ import aiosqlite
 import yaml
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.enums import ChatMemberStatus
 from aiogram.filters import Command
 from aiogram.types import (
@@ -29,12 +32,19 @@ from aiogram.types import (
     Message,
 )
 from PIL import Image, ImageDraw, ImageFont
+from bot_logging import LogIncoming, setup_logging, short, who
 from chat_bridge import ChatBridgeSettings, ForumChatBridge, load_chat_bridge_settings
 from reply_context import RememberIncomingMessage, ReplyToIncoming
 from strings import Icons, Strings
 
 
 NICKNAME_RE = re.compile(r"^[A-Za-z0-9_]{3,16}$")
+
+log_core = logging.getLogger("vpp.core")
+log_user = logging.getLogger("vpp.user")
+log_apps = logging.getLogger("vpp.apps")
+log_report = logging.getLogger("vpp.reports")
+log_admin = logging.getLogger("vpp.admin")
 
 
 def encode_answers(answers: list[str]) -> str:
@@ -97,6 +107,9 @@ class AppConfig:
     messages: BotMessages
     chat_bridge: ChatBridgeSettings
     reply_to_messages: bool = True
+    log_level: str = "INFO"
+    log_file: str | None = None
+    log_colors: str = "auto"
 
 
 @dataclass
@@ -175,6 +188,12 @@ class ApplicationBlockedError(Exception):
         self.status = status
 
 
+class ReportLimitError(Exception):
+    def __init__(self, open_report_id: int) -> None:
+        super().__init__(open_report_id)
+        self.open_report_id = open_report_id
+
+
 def load_config() -> AppConfig:
     config_path = Path(__file__).with_name("config.yml")
     if not config_path.exists():
@@ -197,6 +216,12 @@ def load_config() -> AppConfig:
 
     messages = raw["MESSAGES"]
     bridge = raw.get("BRIDGE", {})
+    logging_raw = raw.get("LOGGING") or {}
+    log_file = logging_raw.get("FILE", "logs/bot.log")
+    if log_file:
+        log_file = Path(str(log_file))
+        if not log_file.is_absolute():
+            log_file = config_path.parent / log_file
 
     return AppConfig(
         bot_token=str(raw["BOT_TOKEN"]),
@@ -229,6 +254,9 @@ def load_config() -> AppConfig:
         ),
         chat_bridge=load_chat_bridge_settings(raw, int(raw["FORUM_CHAT_ID"])),
         reply_to_messages=bool(raw.get("REPLY_TO_MESSAGES", True)),
+        log_level=str(logging_raw.get("LEVEL", "INFO")),
+        log_file=str(log_file) if log_file else None,
+        log_colors=str(logging_raw.get("COLORS", "auto")),
     )
 
 
@@ -239,12 +267,19 @@ class ApplicationStore:
         self.db_path = Path(db_path)
         self.backup_dir = Path(backup_dir)
         self.backup_keep_last = max(1, backup_keep_last)
+        self._last_backup_at = 0.0
+        self._backup_min_interval = 60.0
+
+    def _connect(self) -> aiosqlite.Connection:
+        return aiosqlite.connect(self.db_path, timeout=5.0)
 
     async def init(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.backup_dir.mkdir(parents=True, exist_ok=True)
         self._restore_latest_backup_if_needed()
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
+            await db.execute("PRAGMA journal_mode=WAL")
+            await db.execute("PRAGMA busy_timeout=5000")
             await db.execute(
                 """
                 CREATE TABLE IF NOT EXISTS applications (
@@ -286,12 +321,12 @@ class ApplicationStore:
                 """
             )
             await db.commit()
-        self._backup_now("init")
+        await self._maybe_backup("init", force=True)
 
     async def create(
         self, telegram_id: int, username: str | None, nickname: str, answers: list[str]
     ) -> int:
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             await db.execute("BEGIN IMMEDIATE")
             gate_status = await self._get_gate_status(db, telegram_id)
             if gate_status:
@@ -306,11 +341,17 @@ class ApplicationStore:
                 (telegram_id, username, nickname, encode_answers(answers)),
             )
             await db.commit()
-            self._backup_now("create")
-            return int(cursor.lastrowid)
+            app_id = int(cursor.lastrowid)
+        await self._maybe_backup("create")
+        return app_id
+
+    async def delete_application(self, application_id: int) -> None:
+        async with self._connect() as db:
+            await db.execute("DELETE FROM applications WHERE id = ?", (application_id,))
+            await db.commit()
 
     async def get_latest_status(self, telegram_id: int) -> str | None:
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             cursor = await db.execute(
                 """
                 SELECT status FROM applications
@@ -324,7 +365,7 @@ class ApplicationStore:
             return str(row[0]) if row else None
 
     async def get_gate_status(self, telegram_id: int) -> str | None:
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             return await self._get_gate_status(db, telegram_id)
 
     @staticmethod
@@ -351,7 +392,7 @@ class ApplicationStore:
         return str(row[0]) if row else None
 
     async def get_latest_nickname(self, telegram_id: int) -> str | None:
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             cursor = await db.execute(
                 """
                 SELECT nickname FROM applications
@@ -374,7 +415,12 @@ class ApplicationStore:
         media_type: str,
         file_id: str,
     ) -> int:
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            open_report_id = await self._get_open_report_id(db, telegram_id)
+            if open_report_id is not None:
+                await db.rollback()
+                raise ReportLimitError(open_report_id)
             cursor = await db.execute(
                 """
                 INSERT INTO reports (
@@ -386,11 +432,50 @@ class ApplicationStore:
             )
             await db.commit()
             report_id = int(cursor.lastrowid)
-        self._backup_now("report")
+        await self._maybe_backup("report")
         return report_id
 
+    async def delete_report(self, report_id: int) -> None:
+        async with self._connect() as db:
+            await db.execute("DELETE FROM reports WHERE id = ?", (report_id,))
+            await db.commit()
+
+    async def get_pending_question_report_id(self, telegram_id: int) -> int | None:
+        async with self._connect() as db:
+            cursor = await db.execute(
+                """
+                SELECT id FROM reports
+                WHERE telegram_id = ? AND status = 'question'
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (telegram_id,),
+            )
+            row = await cursor.fetchone()
+            return int(row[0]) if row else None
+
+    async def get_open_report_id(self, telegram_id: int) -> int | None:
+        async with self._connect() as db:
+            return await self._get_open_report_id(db, telegram_id)
+
+    @staticmethod
+    async def _get_open_report_id(
+        db: aiosqlite.Connection, telegram_id: int
+    ) -> int | None:
+        cursor = await db.execute(
+            """
+            SELECT id FROM reports
+            WHERE telegram_id = ? AND status != 'resolved'
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (telegram_id,),
+        )
+        row = await cursor.fetchone()
+        return int(row[0]) if row else None
+
     async def get_report(self, report_id: int) -> Report | None:
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             cursor = await db.execute(
                 """
                 SELECT id, telegram_id, username, nickname, offender, body, media_type,
@@ -405,7 +490,7 @@ class ApplicationStore:
             return self._report_from_row(row) if row else None
 
     async def set_report_message(self, report_id: int, message_id: int) -> None:
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             await db.execute(
                 "UPDATE reports SET admin_message_id = ? WHERE id = ?",
                 (message_id, report_id),
@@ -453,7 +538,7 @@ class ApplicationStore:
         params: tuple[Any, ...],
         condition: str,
     ) -> bool:
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             await db.execute("BEGIN IMMEDIATE")
             cursor = await db.execute(
                 f"UPDATE reports SET {assignment} WHERE id = ? AND {condition}",
@@ -462,7 +547,7 @@ class ApplicationStore:
             await db.commit()
             updated = cursor.rowcount == 1
         if updated:
-            self._backup_now("report")
+            await self._maybe_backup("report")
         return updated
 
     @staticmethod
@@ -486,7 +571,7 @@ class ApplicationStore:
         )
 
     async def get_pending(self, application_id: int) -> tuple[int, str] | None:
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             cursor = await db.execute(
                 "SELECT telegram_id, nickname FROM applications WHERE id = ? AND status = 'pending'",
                 (application_id,),
@@ -495,7 +580,7 @@ class ApplicationStore:
             return (int(row[0]), str(row[1])) if row else None
 
     async def get_by_id(self, application_id: int) -> Application | None:
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             cursor = await db.execute(
                 """
                 SELECT id, telegram_id, username, nickname, answers, status, created_at, decided_by, decided_at, decided_by_name, decision_reason
@@ -521,14 +606,14 @@ class ApplicationStore:
         query += " ORDER BY id DESC LIMIT ?"
         params += (limit,)
 
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             cursor = await db.execute(query, params)
             rows = await cursor.fetchall()
             return [self._application_from_row(row) for row in rows]
 
     async def search(self, query: str, limit: int = 10) -> list[Application]:
         clean = query.strip().lstrip("#")
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             if clean.isdigit():
                 cursor = await db.execute(
                     """
@@ -556,7 +641,7 @@ class ApplicationStore:
             return [self._application_from_row(row) for row in rows]
 
     async def counts_by_status(self) -> dict[str, int]:
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             cursor = await db.execute(
                 "SELECT status, COUNT(*) FROM applications GROUP BY status"
             )
@@ -564,7 +649,7 @@ class ApplicationStore:
             return {str(status): int(count) for status, count in rows}
 
     async def daily_counts(self, days: int = 14) -> list[tuple[str, int]]:
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             cursor = await db.execute(
                 """
                 SELECT DATE(created_at, 'localtime'), COUNT(DISTINCT telegram_id)
@@ -589,7 +674,7 @@ class ApplicationStore:
         ]
 
     async def user_count(self) -> int:
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             cursor = await db.execute(
                 "SELECT COUNT(DISTINCT telegram_id) FROM applications"
             )
@@ -597,7 +682,7 @@ class ApplicationStore:
             return int(row[0]) if row else 0
 
     async def user_ids(self) -> list[int]:
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             cursor = await db.execute(
                 "SELECT DISTINCT telegram_id FROM applications ORDER BY telegram_id"
             )
@@ -612,7 +697,7 @@ class ApplicationStore:
         admin_name: str,
         reason: str | None = None,
     ) -> bool:
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             await db.execute("BEGIN IMMEDIATE")
             cursor = await db.execute(
                 """
@@ -625,11 +710,11 @@ class ApplicationStore:
             await db.commit()
             updated = cursor.rowcount == 1
         if updated:
-            self._backup_now("decide")
+            await self._maybe_backup("decide")
         return updated
 
     async def reopen_pending(self, application_id: int, admin_id: int) -> None:
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             await db.execute("BEGIN IMMEDIATE")
             cursor = await db.execute(
                 """
@@ -646,10 +731,10 @@ class ApplicationStore:
             await db.commit()
             updated = cursor.rowcount == 1
         if updated:
-            self._backup_now("reopen")
+            await self._maybe_backup("reopen")
 
     async def unban_user(self, telegram_id: int, admin_id: int, admin_name: str) -> int:
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             cursor = await db.execute(
                 """
                 UPDATE applications
@@ -665,7 +750,7 @@ class ApplicationStore:
             await db.commit()
             updated = cursor.rowcount
         if updated:
-            self._backup_now("unban")
+            await self._maybe_backup("unban")
         return updated
 
     def _restore_latest_backup_if_needed(self) -> None:
@@ -674,6 +759,13 @@ class ApplicationStore:
         backups = sorted(self.backup_dir.glob(f"{self.db_path.stem}-*.db"))
         if backups:
             shutil.copy2(backups[-1], self.db_path)
+
+    async def _maybe_backup(self, reason: str, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and now - self._last_backup_at < self._backup_min_interval:
+            return
+        self._last_backup_at = now
+        await asyncio.to_thread(self._backup_now, reason)
 
     def _backup_now(self, reason: str) -> None:
         if not self.db_path.exists():
@@ -725,6 +817,19 @@ class ApplicationStore:
 class MinecraftBridge:
     def __init__(self, config: BridgeConfig) -> None:
         self.config = config
+        self._session: aiohttp.ClientSession | None = None
+
+    def _get_session(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            timeout = aiohttp.ClientTimeout(total=self.config.timeout_seconds)
+            headers = {"Authorization": f"Bearer {self.config.token}"}
+            self._session = aiohttp.ClientSession(timeout=timeout, headers=headers)
+        return self._session
+
+    async def close(self) -> None:
+        if self._session is not None and not self._session.closed:
+            await self._session.close()
+            self._session = None
 
     async def get_status(self) -> dict[str, Any]:
         return await self._get_json("/server/status")
@@ -747,16 +852,26 @@ class MinecraftBridge:
         reply: str | None,
         message_format: str | None = None,
         reply_format: str | None = None,
+        emojis: list[dict[str, Any]] | None = None,
+        sticker_key: str | None = None,
     ) -> None:
+        payload: dict[str, Any] = {
+            "sender": sender,
+            "text": text,
+            "reply": reply,
+            "format": message_format,
+            "reply_format": reply_format,
+        }
+        if emojis:
+            payload["emojis"] = emojis
+        if sticker_key:
+            payload["sticker_key"] = sticker_key
+        await self._post_json("/chat/broadcast", payload)
+
+    async def upload_chat_image(self, key: str, png_bytes: bytes) -> None:
         await self._post_json(
-            "/chat/broadcast",
-            {
-                "sender": sender,
-                "text": text,
-                "reply": reply,
-                "format": message_format,
-                "reply_format": reply_format,
-            },
+            "/chat/image",
+            {"key": key, "png": base64.b64encode(png_bytes).decode("ascii")},
         )
 
     async def get_tps(self) -> dict[str, Any]:
@@ -765,76 +880,47 @@ class MinecraftBridge:
     async def get_player_info(self, nickname: str) -> dict[str, Any]:
         return await self._get_json(f"/player/info?name={quote(nickname)}")
 
-    async def kick_player(self, nickname: str, reason: str = "Kicked by admin") -> str:
+    async def kick_player(self, nickname: str, reason: str = "Kicked by admin") -> dict[str, Any]:
         return await self.exec_command(f"kick {nickname} {reason}")
 
     async def add_to_whitelist(self, nickname: str) -> None:
-        timeout = aiohttp.ClientTimeout(total=self.config.timeout_seconds)
-        headers = {"Authorization": f"Bearer {self.config.token}"}
-        payload = {"nickname": nickname}
+        await self._post_text("/whitelist/add", {"nickname": nickname})
 
-        async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
-            async with session.post(
-                f"{self.config.base_url}/whitelist/add", json=payload
-            ) as response:
-                body = await response.text()
-                if response.status >= 400:
-                    raise RuntimeError(
-                        f"Bridge returned HTTP {response.status}: {body}"
-                    )
+    async def exec_command(self, command: str) -> dict[str, Any]:
+        """Send a console command to the bridge and return the parsed JSON response."""
+        return await self._post_json("/console/exec", {"command": command})
 
-    async def exec_command(self, command: str) -> str:
-        """Send a console command to the bridge and return the raw response body."""
-        timeout = aiohttp.ClientTimeout(total=self.config.timeout_seconds)
-        headers = {"Authorization": f"Bearer {self.config.token}"}
-        payload = {"command": command}
-
-        async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
-            async with session.post(
-                f"{self.config.base_url}/console/exec", json=payload
-            ) as response:
-                body = await response.text()
-                if response.status >= 400:
-                    raise RuntimeError(
-                        f"Bridge returned HTTP {response.status}: {body}"
-                    )
-                return body
+    async def _post_text(self, endpoint: str, payload: dict[str, Any]) -> str:
+        session = self._get_session()
+        async with session.post(f"{self.config.base_url}{endpoint}", json=payload) as response:
+            body = await response.text()
+            if response.status >= 400:
+                raise RuntimeError(f"Bridge returned HTTP {response.status}: {body}")
+            return body
 
     async def _get_json(self, endpoint: str) -> dict[str, Any]:
-        timeout = aiohttp.ClientTimeout(total=self.config.timeout_seconds)
-        headers = {"Authorization": f"Bearer {self.config.token}"}
-
-        async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
-            async with session.get(f"{self.config.base_url}{endpoint}") as response:
-                body = await response.text()
-                if response.status >= 400:
-                    raise RuntimeError(
-                        f"Bridge returned HTTP {response.status}: {body}"
-                    )
-                try:
-                    data = await response.json(content_type=None)
-                except aiohttp.ContentTypeError as exc:
-                    raise RuntimeError(f"Bridge returned invalid JSON: {body}") from exc
-                if not isinstance(data, dict):
-                    raise RuntimeError(f"Bridge returned unexpected JSON: {body}")
-                return data
+        session = self._get_session()
+        async with session.get(f"{self.config.base_url}{endpoint}") as response:
+            body = await response.text()
+            if response.status >= 400:
+                raise RuntimeError(f"Bridge returned HTTP {response.status}: {body}")
+            try:
+                data = json.loads(body)
+            except ValueError as exc:
+                raise RuntimeError(f"Bridge returned invalid JSON: {body}") from exc
+            if not isinstance(data, dict):
+                raise RuntimeError(f"Bridge returned unexpected JSON: {body}")
+            return data
 
     async def _post_json(self, endpoint: str, payload: dict[str, Any]) -> dict[str, Any]:
-        timeout = aiohttp.ClientTimeout(total=self.config.timeout_seconds)
-        headers = {"Authorization": f"Bearer {self.config.token}"}
-        async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
-            async with session.post(
-                f"{self.config.base_url}{endpoint}", json=payload
-            ) as response:
-                body = await response.text()
-                if response.status >= 400:
-                    raise RuntimeError(
-                        f"Bridge returned HTTP {response.status}: {body}"
-                    )
-                if not body:
-                    return {}
-                data = await response.json(content_type=None)
-                return data if isinstance(data, dict) else {}
+        body = await self._post_text(endpoint, payload)
+        if not body:
+            return {}
+        try:
+            data = json.loads(body)
+        except ValueError as exc:
+            raise RuntimeError(f"Bridge returned invalid JSON: {body}") from exc
+        return data if isinstance(data, dict) else {}
 
 
 class ApplicationFlow:
@@ -851,7 +937,6 @@ class ApplicationFlow:
         self.reject_sessions: dict[int, RejectionSession] = {}
         self.broadcast_sessions: dict[int, BroadcastSession] = {}
         self.report_drafts: dict[int, ReportDraft] = {}
-        self.report_replies: dict[int, int] = {}
         self.report_questions: dict[int, ReportQuestionSession] = {}
         self._user_locks: dict[int, asyncio.Lock] = {}
         self._register_handlers()
@@ -916,15 +1001,15 @@ class ApplicationFlow:
 
     async def _send_player_menu(self, message: Message, user_id: int) -> None:
         status = await self.store.get_gate_status(user_id)
+        log_user.info("%s открыл меню (статус: %s)", who(message.from_user), status or "нет заявки")
         if status == "banned":
             await message.answer(self.config.messages.application_banned)
             return
 
-        nickname = await self.store.get_latest_nickname(user_id)
         status_message = self._status_message(status)
         if status_message:
             await message.answer(status_message)
-            if nickname:
+            if status == "approved":
                 await message.answer(
                     Strings.REPORT_HINT,
                     reply_markup=self._report_start_keyboard(),
@@ -933,7 +1018,7 @@ class ApplicationFlow:
 
         await message.answer(
             self.config.messages.form_start,
-            reply_markup=self._player_start_keyboard(bool(nickname)),
+            reply_markup=self._player_start_keyboard(),
         )
 
     async def check_sub(self, callback: CallbackQuery, user_id: int) -> bool:
@@ -959,7 +1044,8 @@ class ApplicationFlow:
         action = callback.data.split(":", maxsplit=1)[1]
         user_id = callback.from_user.id
         if action == "report_cancel":
-            self.report_drafts.pop(user_id, None)
+            if self.report_drafts.pop(user_id, None) is not None:
+                log_report.info("%s отменил жалобу", who(callback.from_user))
             await self._safe_clear_reply_markup(callback.message)
             await self._safe_answer(callback)
             await callback.message.answer(Strings.REPORT_CANCELLED)
@@ -984,6 +1070,7 @@ class ApplicationFlow:
                     show_alert=True,
                 )
                 return
+            log_apps.info("%s открыл правила перед заявкой", who(callback.from_user))
             await self._safe_answer(callback)
             await self._safe_clear_reply_markup(callback.message)
             await callback.message.answer(
@@ -1013,6 +1100,7 @@ class ApplicationFlow:
                 return
 
             if not await self.check_sub(callback, user_id):
+                log_apps.info("%s не состоит в группе — анкета не начата", who(callback.from_user))
                 await self._safe_answer(
                     callback,
                     "Вы не ознакомились с правилами",
@@ -1022,6 +1110,7 @@ class ApplicationFlow:
 
             self.report_drafts.pop(user_id, None)
             self.sessions[user_id] = ApplicationSession()
+            log_apps.info("%s начал заполнять анкету", who(callback.from_user))
             await self._safe_answer(callback)
             await self._safe_clear_reply_markup(callback.message)
             await callback.message.answer(self.config.messages.enter_nickname)
@@ -1029,8 +1118,9 @@ class ApplicationFlow:
     @_user_locked
     async def answer_question(self, message: Message, bot: Bot) -> None:
         user_id = message.from_user.id
-        if user_id in self.report_replies:
-            await self._handle_report_reply(message, bot)
+        pending_report_id = await self.store.get_pending_question_report_id(user_id)
+        if pending_report_id is not None:
+            await self._handle_report_reply(message, bot, pending_report_id)
             return
         if user_id in self.report_drafts:
             await self._handle_report_draft(message, bot)
@@ -1062,6 +1152,10 @@ class ApplicationFlow:
             await message.answer(self.config.questions[0])
             return
 
+        if len(text) > 1000:
+            await message.answer("Слишком длинный ответ. Уложитесь в 1000 символов.")
+            return
+
         session.answers.append(text)
 
         if len(session.answers) < len(self.config.questions):
@@ -1084,46 +1178,76 @@ class ApplicationFlow:
             )
         except ApplicationBlockedError as exc:
             self.sessions.pop(user_id, None)
+            log_apps.info("%s: повторная заявка заблокирована (статус: %s)", who(message.from_user), exc.status)
             await message.answer(
                 self._status_message(exc.status) or self.config.messages.already_applied
             )
             return
         self.sessions.pop(user_id, None)
+        log_apps.info("Новая заявка #%d от %s, ник %s", application_id, who(message.from_user), session.nickname)
 
-        await bot.send_message(
-            self.config.admin_chat_id,
-            self._format_application(
-                Application(
-                    id=application_id,
-                    telegram_id=user_id,
-                    username=message.from_user.username,
-                    nickname=session.nickname,
-                    answers=session.answers,
-                    status="pending",
-                    created_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                    decided_by=None,
-                    decided_at=None,
-                    decided_by_name=None,
-                    decision_reason=None,
-                )
-            ),
-            reply_markup=self._application_keyboard(application_id),
-        )
+        try:
+            await bot.send_message(
+                self.config.admin_chat_id,
+                self._format_application(
+                    Application(
+                        id=application_id,
+                        telegram_id=user_id,
+                        username=message.from_user.username,
+                        nickname=session.nickname,
+                        answers=session.answers,
+                        status="pending",
+                        created_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        decided_by=None,
+                        decided_at=None,
+                        decided_by_name=None,
+                        decision_reason=None,
+                    )
+                ),
+                reply_markup=self._application_keyboard(application_id),
+            )
+        except Exception as exc:
+            await self.store.delete_application(application_id)
+            log_apps.error("Не удалось отправить заявку #%d в админ-чат: %s", application_id, exc)
+            await message.answer("Не удалось отправить заявку администраторам. Попробуйте ещё раз чуть позже.")
+            return
         await message.answer(self.config.messages.form_complete)
 
     async def _begin_report(self, callback: CallbackQuery) -> None:
         user_id = callback.from_user.id
-        if await self.store.get_gate_status(user_id) == "banned":
+        status = await self.store.get_gate_status(user_id)
+        if status == "banned":
+            log_report.info("%s: жалоба отклонена — пользователь забанен", who(callback.from_user))
             await self._safe_answer(
                 callback, self.config.messages.application_banned, show_alert=True
             )
             return
         nickname = await self.store.get_latest_nickname(user_id)
-        if not nickname:
-            await self._safe_answer(callback, Strings.REPORT_NO_NICKNAME, show_alert=True)
+        if status != "approved" or not nickname:
+            log_report.info(
+                "%s: жалоба недоступна — заявка не принята (статус: %s)",
+                who(callback.from_user),
+                status or "нет заявки",
+            )
+            await self._safe_answer(callback, Strings.REPORT_ONLY_APPROVED, show_alert=True)
+            await self._safe_clear_reply_markup(callback.message)
+            return
+        open_report_id = await self.store.get_open_report_id(user_id)
+        if open_report_id is not None:
+            log_report.info(
+                "%s: повторная жалоба заблокирована — открыта #%d",
+                who(callback.from_user),
+                open_report_id,
+            )
+            await self._safe_answer(
+                callback,
+                Strings.REPORT_ALREADY_OPEN.format(id=open_report_id),
+                show_alert=True,
+            )
             return
         self.sessions.pop(user_id, None)
         self.report_drafts[user_id] = ReportDraft(nickname=nickname, step="offender")
+        log_report.info("%s начал жалобу (ник %s)", who(callback.from_user), nickname)
         await self._safe_answer(callback)
         await callback.message.answer(
             f"Ваш ник: <code>{html.escape(nickname)}</code>\n{Strings.REPORT_ASK_OFFENDER}",
@@ -1181,33 +1305,60 @@ class ApplicationFlow:
 
         media_type, file_id = media
         self.report_drafts.pop(message.from_user.id, None)
-        report_id = await self.store.create_report(
-            telegram_id=message.from_user.id,
-            username=message.from_user.username,
-            nickname=draft.nickname,
-            offender=draft.offender,
-            body=draft.body,
-            media_type=media_type,
-            file_id=file_id,
+        try:
+            report_id = await self.store.create_report(
+                telegram_id=message.from_user.id,
+                username=message.from_user.username,
+                nickname=draft.nickname,
+                offender=draft.offender,
+                body=draft.body,
+                media_type=media_type,
+                file_id=file_id,
+            )
+        except ReportLimitError as exc:
+            log_report.info(
+                "%s: повторная жалоба заблокирована — открыта #%d",
+                who(message.from_user),
+                exc.open_report_id,
+            )
+            await message.answer(Strings.REPORT_ALREADY_OPEN.format(id=exc.open_report_id))
+            return
+        log_report.info(
+            "Жалоба #%d от %s (ник %s) на %s [%s]: %s",
+            report_id,
+            who(message.from_user),
+            draft.nickname,
+            draft.offender,
+            media_type,
+            short(draft.body),
         )
         report = await self.store.get_report(report_id)
         if report is None:
             await message.answer(Strings.REPORT_SENT)
             return
-        sent = await bot.send_message(
-            self.config.admin_chat_id,
-            self._format_report(report),
-            reply_markup=self._report_keyboard(report),
-        )
+        try:
+            sent = await bot.send_message(
+                self.config.admin_chat_id,
+                self._format_report(report),
+                reply_markup=self._report_keyboard(report),
+            )
+        except Exception as exc:
+            await self.store.delete_report(report_id)
+            log_report.error("Не удалось отправить жалобу #%d в админ-чат: %s", report_id, exc)
+            await message.answer("Не удалось отправить жалобу администраторам. Попробуйте ещё раз чуть позже.")
+            return
         await self.store.set_report_message(report_id, sent.message_id)
-        await self._send_media(bot, self.config.admin_chat_id, media_type, file_id)
+        try:
+            await self._send_media(bot, self.config.admin_chat_id, media_type, file_id)
+        except Exception as exc:
+            log_report.warning("Не удалось отправить вложение жалобы #%d: %s", report_id, exc)
         await message.answer(Strings.REPORT_SENT)
 
-    async def _handle_report_reply(self, message: Message, bot: Bot) -> None:
-        report_id = self.report_replies[message.from_user.id]
+    async def _handle_report_reply(
+        self, message: Message, bot: Bot, report_id: int
+    ) -> None:
         report = await self.store.get_report(report_id)
         if report is None or report.status != "question":
-            self.report_replies.pop(message.from_user.id, None)
             await message.answer(Strings.REPORT_ALREADY_CLOSED)
             return
 
@@ -1216,15 +1367,16 @@ class ApplicationFlow:
         if not text and media is None:
             await message.answer("Ответьте текстом или прикрепите фото, видео или документ.")
             return
+        if len(text) > 1500:
+            text = text[:1500] + "…"
         answer = text or self._media_label(media[0] if media else "")
         if media and text:
             answer = f"{text}\n{self._media_label(media[0])}"
         if not await self.store.answer_report(report_id, answer):
-            self.report_replies.pop(message.from_user.id, None)
             await message.answer(Strings.REPORT_ALREADY_CLOSED)
             return
 
-        self.report_replies.pop(message.from_user.id, None)
+        log_report.info("%s ответил на вопрос по жалобе #%d: %s", who(message.from_user), report_id, short(answer))
         updated = await self.store.get_report(report_id)
         await bot.send_message(
             self.config.admin_chat_id,
@@ -1263,7 +1415,7 @@ class ApplicationFlow:
 
         self.report_questions.pop(message.from_user.id, None)
         await self._clear_report_question_prompt(bot, session)
-        self.report_replies[report.telegram_id] = report.id
+        log_admin.info("Админ %s задал вопрос по жалобе #%d: %s", who(message.from_user), report.id, short(question))
         notified = await self._notify_player(
             bot,
             report.telegram_id,
@@ -1319,6 +1471,7 @@ class ApplicationFlow:
                 if fresh is not None:
                     await self._refresh_report_message(bot, fresh)
                 return
+            log_admin.info("Админ %s взял в работу жалобу #%d", who(callback.from_user), report.id)
             fresh = await self.store.get_report(report_id)
             if fresh is not None:
                 await self._refresh_report_message(bot, fresh)
@@ -1340,7 +1493,7 @@ class ApplicationFlow:
                     callback, Strings.REPORT_ALREADY_CLOSED, show_alert=True
                 )
                 return
-            self.report_replies.pop(report.telegram_id, None)
+            log_admin.info("Админ %s закрыл жалобу #%d", who(callback.from_user), report.id)
             fresh = await self.store.get_report(report_id)
             if fresh is not None:
                 await self._refresh_report_message(bot, fresh)
@@ -1438,6 +1591,13 @@ class ApplicationFlow:
                 updated = await self.store.unban_user(
                     application.telegram_id, admin_id, admin_name
                 )
+                log_admin.info(
+                    "Админ %s разбанил пользователя %s (заявка #%d, ник %s)",
+                    who(callback.from_user),
+                    application.telegram_id,
+                    application.id,
+                    application.nickname,
+                )
                 await self._safe_answer(
                     callback,
                     "Разбанено ✅" if updated else "Бан не найден",
@@ -1467,6 +1627,12 @@ class ApplicationFlow:
             try:
                 await self.bridge.add_to_whitelist(nickname)
             except Exception as exc:
+                log_admin.error(
+                    "Заявка #%d (%s): не удалось добавить в whitelist — %s. Заявка возвращена в ожидание",
+                    application_id,
+                    nickname,
+                    exc,
+                )
                 await self.store.reopen_pending(application_id, admin_id)
                 await self._safe_answer(
                     callback, Strings.WHITELIST_ADD_FAILED, show_alert=True
@@ -1477,6 +1643,12 @@ class ApplicationFlow:
                 return
 
             self.sessions.pop(telegram_id, None)
+            log_admin.info(
+                "Админ %s принял заявку #%d (ник %s), игрок добавлен в whitelist",
+                who(callback.from_user),
+                application_id,
+                nickname,
+            )
             notified = await self._notify_player(
                 bot, telegram_id, self.config.messages.application_accepted
             )
@@ -1516,6 +1688,13 @@ class ApplicationFlow:
                 )
                 return
             self.sessions.pop(telegram_id, None)
+            log_admin.info(
+                "Админ %s забанил по заявке #%d (ник %s, tg %s)",
+                who(callback.from_user),
+                application_id,
+                nickname,
+                telegram_id,
+            )
             notified = await self._notify_player(
                 bot, telegram_id, self.config.messages.application_banned
             )
@@ -1571,7 +1750,9 @@ class ApplicationFlow:
         if action == "kick":
             try:
                 await self.bridge.kick_player(nickname)
+                log_admin.info("Админ %s кикнул игрока %s", who(callback.from_user), nickname)
             except Exception as exc:
+                log_admin.warning("Админ %s: не удалось кикнуть %s — %s", who(callback.from_user), nickname, exc)
                 await callback.message.answer(
                     f"Не удалось кикнуть игрока: <code>{html.escape(str(exc))}</code>"
                 )
@@ -1606,12 +1787,6 @@ class ApplicationFlow:
                 "Отправьте ник, username, Telegram ID или номер заявки. Например: <code>#12</code>."
             )
             return
-        if section == "users":
-            user_count = await self.store.user_count()
-            await callback.message.answer(
-                f"<b>Пользователи бота</b>\nУникальных подавших заявки: <code>{user_count}</code>"
-            )
-            return
         if section == "info":
             counts = Counter(await self.store.counts_by_status())
             user_count = await self.store.user_count()
@@ -1622,16 +1797,6 @@ class ApplicationFlow:
                 f"Заявок всего: <code>{sum(counts.values())}</code>\n"
                 f"Ожидают: <code>{counts.get('pending', 0)}</code>"
             )
-            return
-        if section == "admins":
-            admins = (
-                "\n".join(
-                    f"<code>{admin_id}</code>"
-                    for admin_id in sorted(self.config.admins)
-                )
-                or "Все пользователи считаются админами."
-            )
-            await callback.message.answer(f"<b>Админы</b>\n{admins}")
             return
         if section == "broadcast":
             self.broadcast_sessions[callback.from_user.id] = BroadcastSession()
@@ -1679,14 +1844,29 @@ class ApplicationFlow:
 
             self.broadcast_sessions.pop(message.from_user.id, None)
             user_ids = await self.store.user_ids()
+            log_admin.info(
+                "Админ %s запустил рассылку на %d пользователей: %s",
+                who(message.from_user),
+                len(user_ids),
+                short(text) or f"<{message.content_type}>",
+            )
             sent = 0
             failed = 0
             for user_id in user_ids:
                 try:
                     await bot.copy_message(user_id, message.chat.id, message.message_id)
                     sent += 1
+                except TelegramRetryAfter as exc:
+                    await asyncio.sleep(exc.retry_after)
+                    try:
+                        await bot.copy_message(user_id, message.chat.id, message.message_id)
+                        sent += 1
+                    except Exception:
+                        failed += 1
                 except Exception:
                     failed += 1
+                await asyncio.sleep(0.05)
+            log_admin.info("Рассылка завершена: отправлено %d, ошибок %d", sent, failed)
             await message.answer(
                 f"📣 Рассылка завершена. Отправлено: <code>{sent}</code>, ошибок: <code>{failed}</code>."
             )
@@ -1721,6 +1901,13 @@ class ApplicationFlow:
 
             self.sessions.pop(reject_session.telegram_id, None)
             self.reject_sessions.pop(message.from_user.id, None)
+            log_admin.info(
+                "Админ %s отклонил заявку #%d (ник %s): %s",
+                who(message.from_user),
+                reject_session.application_id,
+                reject_session.nickname,
+                short(reason),
+            )
             await self._clear_reject_prompt(bot, reject_session)
             notified = await self._notify_player(
                 bot,
@@ -1761,14 +1948,27 @@ class ApplicationFlow:
                     Strings.EMPTY_COMMAND, reply_markup=self._console_keyboard()
                 )
                 return True
+            log_admin.info("Админ %s выполнил в консоли: /%s", who(message.from_user), command)
             try:
                 result = await self.bridge.exec_command(command)
+                ok = bool(result.get("ok", True))
+                output = str(result.get("output") or "").strip()
+                header = (
+                    f"✅ <code>/{html.escape(command)}</code>"
+                    if ok
+                    else f"⚠️ <code>/{html.escape(command)}</code> (команда не выполнена)"
+                )
+                body = (
+                    f"\n<pre>{self._escape_capped(output, 3500)}</pre>"
+                    if output
+                    else "\n<i>(консоль не вернула вывода)</i>"
+                )
                 await message.answer(
-                    "Команда отправлена в консоль.\n"
-                    f"<code>{html.escape(result)}</code>",
+                    header + body,
                     reply_markup=self._console_keyboard(),
                 )
             except Exception as exc:
+                log_admin.warning("Команда /%s не выполнена: %s", command, exc)
                 await message.answer(
                     f"Ошибка при отправке команды: <code>{html.escape(str(exc))}</code>\n\n"
                     "Режим консоли остается включенным.",
@@ -1782,6 +1982,12 @@ class ApplicationFlow:
 
         self.admin_search_sessions.discard(message.from_user.id)
         applications = await self.store.search(message_text)
+        log_admin.info(
+            "Админ %s искал «%s» — найдено %d",
+            who(message.from_user),
+            short(message_text, 40),
+            len(applications),
+        )
         if not applications:
             await message.answer(Strings.NOTHING_FOUND)
             return True
@@ -1949,7 +2155,7 @@ class ApplicationFlow:
             self.config.questions, application.answers, strict=False
         ):
             lines.append(f"<b>{html.escape(question)}</b>")
-            lines.append(html.escape(answer))
+            lines.append(self._escape_capped(answer, 900))
             lines.append("")
 
         return "\n".join(lines).strip()
@@ -2058,29 +2264,19 @@ class ApplicationFlow:
         )
 
     @staticmethod
-    def _player_start_keyboard(can_report: bool) -> InlineKeyboardMarkup:
-        rows = [
-            [
-                InlineKeyboardButton(
-                    text=Strings.BUTTON_START,
-                    callback_data="flow:start",
-                    icon_custom_emoji_id=Icons.FORM,
-                    style="primary",
-                )
-            ]
-        ]
-        if can_report:
-            rows.append(
+    def _player_start_keyboard() -> InlineKeyboardMarkup:
+        return InlineKeyboardMarkup(
+            inline_keyboard=[
                 [
                     InlineKeyboardButton(
-                        text=Strings.REPORT_BUTTON,
-                        callback_data="flow:report",
-                        icon_custom_emoji_id=Icons.REPORT,
-                        style="danger",
+                        text=Strings.BUTTON_START,
+                        callback_data="flow:start",
+                        icon_custom_emoji_id=Icons.FORM,
+                        style="primary",
                     )
                 ]
-            )
-        return InlineKeyboardMarkup(inline_keyboard=rows)
+            ]
+        )
 
     @staticmethod
     def _report_start_keyboard() -> InlineKeyboardMarkup:
@@ -2176,17 +2372,31 @@ class ApplicationFlow:
             f"Telegram ID: <code>{report.telegram_id}</code>",
             f"Нарушитель: <code>{html.escape(report.offender)}</code>",
             "",
-            html.escape(report.body),
+            self._escape_capped(report.body, 2200),
         ]
         if report.taken_by_name:
             lines.append(f"Взял: {html.escape(report.taken_by_name)}")
         if report.question:
-            lines.append(f"Вопрос: {html.escape(report.question)}")
+            lines.append(f"Вопрос: {self._escape_capped(report.question, 600)}")
         if report.answer:
-            lines.append(f"Ответ: {html.escape(report.answer)}")
+            lines.append(f"Ответ: {self._escape_capped(report.answer, 800)}")
         if report.resolved_by_name:
             lines.append(f"Закрыл: {html.escape(report.resolved_by_name)}")
         return "\n".join(lines)
+
+    @staticmethod
+    def _escape_capped(text: str, max_len: int) -> str:
+        escaped = html.escape(text)
+        if len(escaped) <= max_len:
+            return escaped
+        lo, hi = 0, len(text)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if len(html.escape(text[:mid])) <= max_len - 1:
+                lo = mid
+            else:
+                hi = mid - 1
+        return html.escape(text[:lo]) + "…"
 
     async def _refresh_report_message(self, bot: Bot, report: Report) -> None:
         if report.admin_message_id is None:
@@ -2331,101 +2541,236 @@ class ApplicationFlow:
             ]
         )
 
+    @staticmethod
+    def _monotone_spline(
+        points: list[tuple[float, float]],
+        min_y: float,
+        max_y: float,
+        steps_per_segment: int = 24,
+    ) -> list[tuple[float, float]]:
+        n = len(points)
+        if n <= 1:
+            return list(points)
+        xs = [p[0] for p in points]
+        ys = [p[1] for p in points]
+        deltas = [
+            (ys[i + 1] - ys[i]) / max(1e-6, xs[i + 1] - xs[i]) for i in range(n - 1)
+        ]
+        m = [0.0] * n
+        m[0] = deltas[0]
+        m[-1] = deltas[-1]
+        for i in range(1, n - 1):
+            if deltas[i - 1] * deltas[i] <= 0.0:
+                m[i] = 0.0
+            else:
+                m[i] = 0.5 * (deltas[i - 1] + deltas[i])
+        for i in range(n - 1):
+            if abs(deltas[i]) < 1e-9:
+                m[i] = 0.0
+                m[i + 1] = 0.0
+            else:
+                a = m[i] / deltas[i]
+                b = m[i + 1] / deltas[i]
+                norm = a * a + b * b
+                if norm > 9.0:
+                    tau = 3.0 / (norm**0.5)
+                    m[i] = tau * a * deltas[i]
+                    m[i + 1] = tau * b * deltas[i]
+
+        sampled: list[tuple[float, float]] = []
+        for i in range(n - 1):
+            x0, x1 = xs[i], xs[i + 1]
+            y0, y1 = ys[i], ys[i + 1]
+            h = x1 - x0
+            for step in range(steps_per_segment):
+                t = step / steps_per_segment
+                t2 = t * t
+                t3 = t2 * t
+                h00 = 2 * t3 - 3 * t2 + 1
+                h10 = t3 - 2 * t2 + t
+                h01 = -2 * t3 + 3 * t2
+                h11 = t3 - t2
+                y = h00 * y0 + h10 * h * m[i] + h01 * y1 + h11 * h * m[i + 1]
+                y = max(min_y, min(max_y, y))
+                sampled.append((x0 + h * t, y))
+        sampled.append((xs[-1], max(min_y, min(max_y, ys[-1]))))
+        return sampled
+
     def _build_stats_png(self, values: list[tuple[str, int]]) -> bytes:
         scale = 2
         width = 920
-        height = 420
-        image = Image.new("RGB", (width * scale, height * scale), "#17111a")
+        height = 440
+        W, H = width * scale, height * scale
+        image = Image.new("RGBA", (W, H), (23, 17, 26, 255))
         draw = ImageDraw.Draw(image)
 
         def s(value: float) -> int:
             return round(value * scale)
 
-        title_font = self._load_font(34 * scale, bold=True)
-        value_font = self._load_font(22 * scale, bold=True)
-        label_font = self._load_font(17 * scale)
-        small_font = self._load_font(15 * scale)
+        title_font = self._load_font(30 * scale, bold=True)
+        pill_font = self._load_font(16 * scale, bold=True)
+        value_font = self._load_font(18 * scale, bold=True)
+        label_font = self._load_font(15 * scale)
+        axis_font = self._load_font(14 * scale)
 
-        left = 66
-        top = 74
-        chart_width = width - 118
-        chart_height = height - 156
-        max_value = max([count for _, count in values] + [1])
-        bar_gap = 10
-        bar_width = max(20, (chart_width - bar_gap * (len(values) - 1)) / len(values))
+        total_count = sum(count for _, count in values)
+        peak_count = max((count for _, count in values), default=0)
+        # Clean integer top scale with breathing room above the highest value
+        y_steps = 4
+        if peak_count <= 4:
+            y_max = 4
+        else:
+            step = max(1, (peak_count + y_steps - 1) // y_steps)
+            y_max = step * y_steps
 
-        colors = {
-            "panel": "#231722",
-            "axis": "#6a4b61",
-            "grid": "#3a2635",
-            "bar": "#ff9fbc",
-            "bar_top": "#ffd1dc",
-            "text": "#fff4f8",
-            "muted": "#d7a7b8",
-        }
-
+        # Card background + subtle border
         draw.rounded_rectangle(
             [s(18), s(18), s(width - 18), s(height - 18)],
-            radius=s(26),
-            fill=colors["panel"],
+            radius=s(24),
+            fill=(35, 23, 34, 255),
+            outline=(66, 44, 62, 255),
+            width=s(1.5),
         )
+
+        # Title + summary pill on the right
         draw.text(
-            (s(42), s(34)),
+            (s(44), s(36)),
             "Заявки за последние 14 дней",
             font=title_font,
-            fill=colors["text"],
+            fill=(255, 244, 248, 255),
         )
-        # Subtitle removed per user request (previously: "Розовая сакура")
+        pill_text = f"Всего: {total_count}  ·  Макс: {peak_count}"
+        pill_box = draw.textbbox((0, 0), pill_text, font=pill_font)
+        pill_tw = pill_box[2] - pill_box[0]
+        pill_th = pill_box[3] - pill_box[1]
+        pill_pad_x, pill_pad_y = s(16), s(9)
+        pill_right = s(width - 42)
+        pill_left = pill_right - pill_tw - pill_pad_x * 2
+        pill_top = s(38)
+        pill_bottom = pill_top + pill_th + pill_pad_y * 2
+        draw.rounded_rectangle(
+            [pill_left, pill_top, pill_right, pill_bottom],
+            radius=s(14),
+            fill=(52, 34, 49, 255),
+            outline=(110, 72, 98, 255),
+            width=s(1),
+        )
+        draw.text(
+            (pill_left + pill_pad_x, pill_top + pill_pad_y - pill_box[1]),
+            pill_text,
+            font=pill_font,
+            fill=(255, 186, 209, 255),
+        )
 
-        for step in range(5):
-            y = top + chart_height - (chart_height / 4) * step
+        left = 74.0
+        right = width - 48.0
+        top = 114.0
+        bottom = height - 76.0
+        chart_w = right - left
+        chart_h = bottom - top
+
+        # Horizontal grid lines and Y-axis labels
+        for step_idx in range(y_steps + 1):
+            frac = step_idx / y_steps
+            y_pos = bottom - chart_h * frac
+            tick_val = round(y_max * frac)
+            line_color = (106, 75, 97, 255) if step_idx == 0 else (56, 38, 53, 255)
             draw.line(
-                [s(left), s(y), s(left + chart_width), s(y)],
-                fill=colors["axis"] if step == 0 else colors["grid"],
-                width=s(2 if step == 0 else 1),
+                [s(left), s(y_pos), s(right), s(y_pos)],
+                fill=line_color,
+                width=s(1.6 if step_idx == 0 else 1),
             )
-        draw.line(
-            [s(left), s(top), s(left), s(top + chart_height)],
-            fill=colors["axis"],
-            width=s(2),
-        )
-
-        for index, (day, count) in enumerate(values):
-            x = left + index * (bar_width + bar_gap)
-            bar_height = max(2, (count / max_value) * chart_height)
-            y = top + chart_height - bar_height
-            rect = [s(x), s(y), s(x + bar_width), s(top + chart_height)]
-            draw.rounded_rectangle(rect, radius=s(10), fill=colors["bar"])
-            draw.rounded_rectangle(
-                [rect[0], rect[1], rect[2], min(rect[3], rect[1] + s(18))],
-                radius=s(10),
-                fill=colors["bar_top"],
-            )
-
-            count_text = str(count)
-            count_box = draw.textbbox((0, 0), count_text, font=value_font)
+            tick_str = str(tick_val)
+            tb = draw.textbbox((0, 0), tick_str, font=axis_font)
             draw.text(
-                (s(x + bar_width / 2) - (count_box[2] - count_box[0]) / 2, s(y - 30)),
-                count_text,
+                (s(left - 14) - (tb[2] - tb[0]), s(y_pos) - (tb[3] - tb[1]) / 2 - tb[1]),
+                tick_str,
+                font=axis_font,
+                fill=(166, 126, 146, 255),
+            )
+
+        n = len(values)
+        pts: list[tuple[float, float]] = []
+        for idx, (_, count) in enumerate(values):
+            x_pos = left + (chart_w * idx / max(1, n - 1)) if n > 1 else left + chart_w / 2
+            y_pos = bottom - (count / y_max) * chart_h
+            pts.append((x_pos, y_pos))
+
+        spline_pts = self._monotone_spline(pts, top, bottom, steps_per_segment=24)
+        scaled_spline = [(s(px), s(py)) for px, py in spline_pts]
+
+        # Gradient area fill under the spline
+        if len(scaled_spline) >= 2:
+            mask = Image.new("L", (W, H), 0)
+            mask_draw = ImageDraw.Draw(mask)
+            poly = [(scaled_spline[0][0], s(bottom))] + scaled_spline + [(scaled_spline[-1][0], s(bottom))]
+            mask_draw.polygon(poly, fill=255)
+
+            grad = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+            grad_draw = ImageDraw.Draw(grad)
+            top_px, bot_px = s(top), s(bottom)
+            span = max(1, bot_px - top_px)
+            for py in range(top_px, bot_px + 1):
+                t = (py - top_px) / span
+                alpha = round(105 * ((1.0 - t) ** 1.35) + 6)
+                grad_draw.line([(s(left), py), (s(right), py)], fill=(255, 148, 184, alpha))
+            image.paste(grad, (0, 0), mask)
+
+            # Soft outer glow + crisp main curve
+            glow_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+            glow_draw = ImageDraw.Draw(glow_layer)
+            glow_draw.line(scaled_spline, fill=(255, 148, 184, 55), width=s(8), joint="curve")
+            glow_draw.line(scaled_spline, fill=(255, 178, 206, 110), width=s(4.5), joint="curve")
+            image.alpha_composite(glow_layer)
+
+            draw = ImageDraw.Draw(image)
+            draw.line(scaled_spline, fill=(255, 198, 218, 255), width=s(2.6), joint="curve")
+
+        # Data points, value labels, and X-axis date labels
+        for idx, ((day, count), (px, py)) in enumerate(zip(values, pts)):
+            cx, cy = s(px), s(py)
+            if count > 0:
+                r_out = s(5.2)
+                r_in = s(2.4)
+                draw.ellipse(
+                    [cx - r_out, cy - r_out, cx + r_out, cy + r_out],
+                    fill=(255, 159, 188, 255),
+                    outline=(35, 23, 34, 255),
+                    width=s(1.6),
+                )
+                draw.ellipse(
+                    [cx - r_in, cy - r_in, cx + r_in, cy + r_in],
+                    fill=(255, 246, 250, 255),
+                )
+            else:
+                r_zero = s(3.2)
+                draw.ellipse(
+                    [cx - r_zero, cy - r_zero, cx + r_zero, cy + r_zero],
+                    fill=(112, 78, 102, 255),
+                )
+
+            val_str = str(count)
+            vb = draw.textbbox((0, 0), val_str, font=value_font)
+            val_color = (255, 244, 248, 255) if count > 0 else (150, 114, 134, 255)
+            draw.text(
+                (cx - (vb[2] - vb[0]) / 2, cy - s(24) - vb[1]),
+                val_str,
                 font=value_font,
-                fill=colors["text"],
+                fill=val_color,
             )
 
             label = day[5:]
-            label_box = draw.textbbox((0, 0), label, font=label_font)
+            lb = draw.textbbox((0, 0), label, font=label_font)
             draw.text(
-                (
-                    s(x + bar_width / 2) - (label_box[2] - label_box[0]) / 2,
-                    s(height - 58),
-                ),
+                (cx - (lb[2] - lb[0]) / 2, s(bottom + 18) - lb[1]),
                 label,
                 font=label_font,
-                fill=colors["muted"],
+                fill=(206, 162, 182, 255),
             )
 
-        image = image.resize((width, height), Image.Resampling.LANCZOS)
+        out_img = image.convert("RGB").resize((width, height), Image.Resampling.LANCZOS)
         output = BytesIO()
-        image.save(output, format="PNG", optimize=True)
+        out_img.save(output, format="PNG", optimize=True)
         return output.getvalue()
 
     @staticmethod
@@ -2482,7 +2827,7 @@ class ApplicationFlow:
         for candidate in candidates:
             try:
                 return ImageFont.truetype(candidate, size)
-            except OSError, IOError:
+            except OSError:
                 continue
 
         # As a last resort try to use a PIL bundled font by name (may fail on some installs)
@@ -2495,7 +2840,8 @@ class ApplicationFlow:
         try:
             await bot.send_message(telegram_id, text)
             return True
-        except Exception:
+        except Exception as exc:
+            log_user.warning("Не удалось написать пользователю %s: %s", telegram_id, exc)
             return False
 
     async def _allow_admin_callback(self, callback: CallbackQuery) -> bool:
@@ -2532,7 +2878,7 @@ class ApplicationFlow:
             pass
 
     def _is_admin(self, telegram_id: int) -> bool:
-        return not self.config.admins or telegram_id in self.config.admins
+        return telegram_id in self.config.admins
 
     def _status_message(self, status: str | None) -> str | None:
         if status == "banned":
@@ -2546,13 +2892,18 @@ class ApplicationFlow:
 
 async def main() -> None:
     config = load_config()
+    setup_logging(config.log_level, config.log_file, config.log_colors)
+    log_core.info("Запуск бота. Логи пишутся в %s", config.log_file or "консоль")
     store = ApplicationStore(
         config.db_path, config.db_backup_dir, config.db_backup_keep_last
     )
     await store.init()
+    log_core.info("База данных: %s", config.db_path)
 
     bot = Bot(config.bot_token, default=DefaultBotProperties(parse_mode="HTML"))
     dispatcher = Dispatcher()
+    dispatcher.message.outer_middleware(LogIncoming())
+    dispatcher.callback_query.outer_middleware(LogIncoming())
     if config.reply_to_messages:
         bot.session.middleware(ReplyToIncoming())
         dispatcher.message.outer_middleware(RememberIncomingMessage())
@@ -2561,12 +2912,25 @@ async def main() -> None:
     forum = ForumChatBridge(config.chat_bridge, minecraft)
     dispatcher.include_router(flow.router)
     dispatcher.include_router(forum.router)
+    if not config.admins:
+        log_core.warning("Список ADMINS пуст — доступ к админ-панели закрыт для всех")
+    log_core.info(
+        "Админ-чат %s, админов %d, мост %s",
+        config.admin_chat_id,
+        len(config.admins),
+        config.bridge.base_url,
+    )
     poller = asyncio.create_task(forum.run(bot))
     try:
         await dispatcher.start_polling(bot)
     finally:
         poller.cancel()
+        await minecraft.close()
+        log_core.info("Бот остановлен")
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass

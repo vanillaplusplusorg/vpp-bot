@@ -19,6 +19,8 @@ from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import Message
 
+from tg_media import TelegramMediaCache, utf16_len
+
 log = logging.getLogger(__name__)
 
 MEDIA_LABELS = {
@@ -44,7 +46,11 @@ class ServerLink(Protocol):
         reply: str | None,
         message_format: str | None = None,
         reply_format: str | None = None,
+        emojis: list[dict[str, Any]] | None = None,
+        sticker_key: str | None = None,
     ) -> None: ...
+
+    async def upload_chat_image(self, key: str, png_bytes: bytes) -> None: ...
 
     async def get_tps(self) -> dict[str, Any]: ...
 
@@ -85,21 +91,21 @@ class ChatBridgeSettings:
 
 
 DEFAULT_FORMATS: dict[str, str] = {
-    "SERVER_START": "✅ Сервер запущен!",
-    "SERVER_STOP": "❌ Сервер остановлен!",
-    "JOIN": "🥳 {name} зашёл на сервер",
-    "FIRST_JOIN": "🥳 {name} в первый раз зашёл на сервер",
-    "LEAVE": "😕 {name} покинул сервер",
-    "DEATH": "☠️ {text}",
-    "DEATH_UNKNOWN": "☠️ {name} погиб",
-    "ADVANCEMENT_TASK": "😼 {name} получил достижение <b>{title}</b>",
-    "ADVANCEMENT_GOAL": "🎯 {name} достиг цели <b>{title}</b>",
-    "ADVANCEMENT_CHALLENGE": "🏅 {name} завершил испытание <b>{title}</b>",
+    "SERVER_START": '<tg-emoji emoji-id="5776375003280838798">✅</tg-emoji> Сервер запущен!',
+    "SERVER_STOP": '<tg-emoji emoji-id="5778527486270770928">❌</tg-emoji> Сервер остановлен!',
+    "JOIN": '<tg-emoji emoji-id="5994750571041525522">👋</tg-emoji> {name} зашёл на сервер',
+    "FIRST_JOIN": '<tg-emoji emoji-id="5994502837327892086">🎉</tg-emoji> {name} в первый раз зашёл на сервер',
+    "LEAVE": '<tg-emoji emoji-id="5877341274863832725">🚪</tg-emoji> {name} покинул сервер',
+    "DEATH": '<tg-emoji emoji-id="5881702736843511327">☠️</tg-emoji> {text}',
+    "DEATH_UNKNOWN": '<tg-emoji emoji-id="5881702736843511327">☠️</tg-emoji> {name} погиб',
+    "ADVANCEMENT_TASK": '<tg-emoji emoji-id="5958376256788502078">⭐️</tg-emoji> {name} получил достижение <b>{title}</b>',
+    "ADVANCEMENT_GOAL": '<tg-emoji emoji-id="5931621672846103580">🎯</tg-emoji> {name} достиг цели <b>{title}</b>',
+    "ADVANCEMENT_CHALLENGE": '<tg-emoji emoji-id="6008118472066732010">🏅</tg-emoji> {name} завершил испытание <b>{title}</b>',
     "ADVANCEMENT_DESCRIPTION": "\n<i>{description}</i>",
-    "CHAT": "<b>{name}</b>: {text}",
-    "LIST": "📝 Онлайн {count}: {players}",
-    "LIST_EMPTY": "📝 Сейчас никто не играет",
-    "TPS": "📊 TPS: <code>{tps}</code>\n⏱️ MSPT: <code>{mspt}</code>",
+    "CHAT": '<tg-emoji emoji-id="5886666250158870040">💬</tg-emoji> <b>{name}</b>: {text}',
+    "LIST": '<tg-emoji emoji-id="5915556996215476302">👥</tg-emoji> Онлайн {count}: {players}',
+    "LIST_EMPTY": '<tg-emoji emoji-id="5915556996215476302">👥</tg-emoji> Сейчас никто не играет',
+    "TPS": '<tg-emoji emoji-id="5877485980901971030">📊</tg-emoji> TPS: <code>{tps}</code>\n<tg-emoji emoji-id="5778605968208170641">🕒</tg-emoji> MSPT: <code>{mspt}</code>',
     "SERVER_UNAVAILABLE": "Сервер недоступен: {error}",
 }
 
@@ -221,9 +227,17 @@ def take_new_events(
 STATUS_EVENTS = frozenset({"server_start", "server_stop"})
 
 
-def topic_for_event(kind: str, settings: ChatBridgeSettings) -> int | None:
+def topic_for_event(
+    kind: str, settings: ChatBridgeSettings, chat: str | None = None
+) -> int | None:
     if kind in STATUS_EVENTS:
         return settings.status_topic_id
+    if kind == "custom" and chat:
+        target = str(chat).strip().lower()
+        if target == "status":
+            return settings.status_topic_id
+        if target.isdigit() and int(target) > 0:
+            return int(target)
     return settings.chat_topic_id
 
 
@@ -426,7 +440,8 @@ def _media_label(message: Message) -> str | None:
     if message.document:
         return MEDIA_LABELS["document"]
     if message.sticker:
-        return MEDIA_LABELS["sticker"]
+        emoji = getattr(message.sticker, "emoji", None)
+        return f"[Стикер {emoji}]" if emoji else MEDIA_LABELS["sticker"]
     if message.poll:
         return MEDIA_LABELS["poll"]
     return None
@@ -458,6 +473,7 @@ class ForumChatBridge:
     def __init__(self, settings: ChatBridgeSettings, server: ServerLink) -> None:
         self.settings = settings
         self.server = server
+        self._media = TelegramMediaCache(server)
         self._missing_topics: set[int] = set()
         self.router = Router()
         self._cursor = 0
@@ -494,6 +510,7 @@ class ForumChatBridge:
                         # The plugin numbers events from 1 after each server start.
                         self._cursor = 0
                         self._primed = True
+                        self._media.reset_uploaded()
                         continue
                 self._cursor, self._primed, fresh = take_new_events(
                     events, self._cursor, self._primed, self._started_ms
@@ -544,13 +561,26 @@ class ForumChatBridge:
             return
         if command.startswith("/") or not self._accepts_chat(message):
             return
+        raw_plain = telegram_plain_text(message)
         body = apply_prefix(
-            telegram_plain_text(message),
+            raw_plain,
             self.settings.require_prefix_telegram,
             self.settings.keep_prefix,
         )
         if not body or not body.strip():
             return
+        emojis: list[dict[str, Any]] = []
+        sticker_k: str | None = None
+        bot = getattr(message, "bot", None)
+        if bot is not None:
+            orig_text = message.text or message.caption or ""
+            label = _media_label(message)
+            prefix_added = f"{label} " if (label and orig_text) else ""
+            stripped_chars = len(raw_plain) - len(body) if raw_plain.endswith(body) else 0
+            shift = utf16_len(prefix_added) - utf16_len(raw_plain[:stripped_chars])
+            emojis, sticker_k = await self._media.prepare_message_media(
+                bot, message, utf16_shift=shift, body_utf16_len=utf16_len(body)
+            )
         try:
             await self.server.broadcast_chat(
                 sender_name(message),
@@ -558,6 +588,8 @@ class ForumChatBridge:
                 reply_excerpt(message) if self.settings.minecraft_reply_enabled else None,
                 self.settings.minecraft_message_format,
                 self.settings.minecraft_reply_format,
+                emojis=emojis or None,
+                sticker_key=sticker_k,
             )
         except Exception as exc:
             log.warning("Could not forward Telegram message: %s", exc)
@@ -567,16 +599,41 @@ class ForumChatBridge:
             return
         if message.from_user is not None and message.from_user.is_bot:
             return
-        body = telegram_plain_text(message).strip()
-        if not body:
+        raw_text = (message.text or "").strip()
+        if raw_text.startswith("/"):
             return
+        raw_plain = telegram_plain_text(message)
+        body = apply_prefix(
+            raw_plain,
+            self.settings.require_prefix_telegram,
+            self.settings.keep_prefix,
+        )
+        if not body or not body.strip():
+            return
+        final_body = f"{self.settings.minecraft_edit_prefix}{body.strip()}"
+        emojis: list[dict[str, Any]] = []
+        bot = getattr(message, "bot", None)
+        if bot is not None:
+            orig_text = message.text or message.caption or ""
+            label = _media_label(message)
+            prefix_added = f"{label} " if (label and orig_text) else ""
+            stripped_chars = len(raw_plain) - len(body.lstrip()) if raw_plain.endswith(body) else 0
+            shift = (
+                utf16_len(self.settings.minecraft_edit_prefix)
+                + utf16_len(prefix_added)
+                - utf16_len(raw_plain[:stripped_chars])
+            )
+            emojis, _ = await self._media.prepare_message_media(
+                bot, message, utf16_shift=shift, body_utf16_len=utf16_len(final_body)
+            )
         try:
             await self.server.broadcast_chat(
                 sender_name(message),
-                f"{self.settings.minecraft_edit_prefix}{body}",
+                final_body,
                 None,
                 self.settings.minecraft_message_format,
                 self.settings.minecraft_reply_format,
+                emojis=emojis or None,
             )
         except Exception as exc:
             log.warning("Could not forward edited Telegram message: %s", exc)
@@ -638,7 +695,8 @@ class ForumChatBridge:
         text = format_server_event(event, self.settings)
         if text is None:
             return
-        await self._send(bot, text, kind)
+        chat = str(event.get("chat")) if event.get("chat") is not None else None
+        await self._send(bot, text, kind, chat=chat)
 
     async def _merged_rejoin(self, bot: Bot, event: dict[str, Any]) -> bool:
         window = self.settings.leave_join_merge_window
@@ -696,8 +754,10 @@ class ForumChatBridge:
                 self._last_chat[key] = (now, sent.message_id, text)
         return True
 
-    async def _send(self, bot: Bot, text: str, kind: str) -> Message | None:
-        topic_id = topic_for_event(kind, self.settings)
+    async def _send(
+        self, bot: Bot, text: str, kind: str, chat: str | None = None
+    ) -> Message | None:
+        topic_id = topic_for_event(kind, self.settings, chat=chat)
         if topic_id in self._missing_topics:
             return None
         try:

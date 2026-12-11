@@ -6,7 +6,13 @@ from pathlib import Path
 
 import aiosqlite
 
-from bot import ApplicationBlockedError, ApplicationStore, decode_answers, encode_answers
+from bot import (
+    ApplicationBlockedError,
+    ApplicationStore,
+    ReportLimitError,
+    decode_answers,
+    encode_answers,
+)
 
 
 class ApplicationStoreTest(unittest.TestCase):
@@ -131,6 +137,73 @@ class ApplicationStoreTest(unittest.TestCase):
             self.assertEqual(saved.answer, "yesterday")
 
         asyncio.run(scenario())
+
+    def test_only_one_open_report_per_user(self) -> None:
+        async def scenario() -> None:
+            await self.store.init()
+            first = await self.store.create_report(1, "user", "Steve", "Alex", "grief", "photo", "f1")
+            self.assertEqual(await self.store.get_open_report_id(1), first)
+            with self.assertRaises(ReportLimitError) as caught:
+                await self.store.create_report(1, "user", "Steve", "Bob", "spam", "photo", "f2")
+            self.assertEqual(caught.exception.open_report_id, first)
+            other = await self.store.create_report(2, "other", "Alex", "Bob", "grief", "photo", "f3")
+            self.assertNotEqual(other, first)
+
+            self.assertTrue(await self.store.resolve_report(first, 9, "Admin"))
+            self.assertIsNone(await self.store.get_open_report_id(1))
+            second = await self.store.create_report(1, "user", "Steve", "Bob", "again", "photo", "f4")
+            self.assertGreater(second, first)
+
+        asyncio.run(scenario())
+
+    def test_pending_question_survives_restart_and_delete_rolls_back(self) -> None:
+        async def scenario() -> None:
+            await self.store.init()
+            app_id = await self.store.create(10, "u", "Steve", ["18"])
+            await self.store.delete_application(app_id)
+            self.assertIsNone(await self.store.get_by_id(app_id))
+
+            report_id = await self.store.create_report(
+                10, "u", "Steve", "Alex", "grief", "photo", "f1"
+            )
+            self.assertIsNone(await self.store.get_pending_question_report_id(10))
+            self.assertTrue(await self.store.ask_report(report_id, "coords?"))
+            self.assertEqual(await self.store.get_pending_question_report_id(10), report_id)
+            self.assertTrue(await self.store.answer_report(report_id, "100 64 -20"))
+            self.assertIsNone(await self.store.get_pending_question_report_id(10))
+
+            report2 = await self.store.create_report(
+                11, "u2", "Alex", "Bob", "spam", "photo", "f2"
+            )
+            await self.store.delete_report(report2)
+            self.assertIsNone(await self.store.get_report(report2))
+
+        asyncio.run(scenario())
+
+    def test_empty_admins_fails_closed_and_escape_capped_stays_within_limit(self) -> None:
+        from bot import AppConfig, ApplicationFlow, BotMessages, BridgeConfig, MinecraftBridge
+        from chat_bridge import load_chat_bridge_settings
+
+        cfg = AppConfig(
+            bot_token="t",
+            bot_username="",
+            admin_chat_id=-1,
+            forum_chat_id=-2,
+            admins=set(),
+            bridge=BridgeConfig("http://127.0.0.1:8088", "secret", 5),
+            db_path=str(self.store.db_path),
+            db_backup_dir=str(self.store.backup_dir),
+            db_backup_keep_last=5,
+            questions=["q1"],
+            messages=BotMessages("a", "b", "c", "d", "e", "f", "g", "h"),
+            chat_bridge=load_chat_bridge_settings({}, -2),
+        )
+        flow = ApplicationFlow(cfg, self.store, MinecraftBridge(cfg.bridge))
+        self.assertFalse(flow._is_admin(12345))
+
+        capped = ApplicationFlow._escape_capped("<" * 500, 100)
+        self.assertLessEqual(len(capped), 100)
+        self.assertTrue(capped.endswith("…"))
 
 
 if __name__ == "__main__":
